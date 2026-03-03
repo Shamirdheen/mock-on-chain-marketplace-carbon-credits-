@@ -1,0 +1,144 @@
+{
+  "design_system": {
+    "theme": "dark",
+    "style_name": "Bioluminescent Ledger",
+    "core_philosophy": "Nature meets The Machine. Deep, organic darkness illuminated by precise, data-driven light. We are not saving the planet with paper; we are saving it with code.",
+    "typography": {
+      "font_family_heading": "Unbounded, sans-serif",
+      "font_family_body": "Rajdhani, sans-serif",
+      "font_family_code": "JetBrains Mono, monospace",
+      "scale": {
+        "h1": "text-5xl md:text-7xl font-bold tracking-tight leading-none",
+        "h2": "text-4xl md:text-5xl font-semibold tracking-tight",
+        "h3": "text-2xl md:text-3xl font-medium",
+        "body_large": "text-lg md:text-xl font-normal leading-relaxed",
+        "body_default": "text-base font-normal leading-relaxed",
+        "caption": "text-sm font-light tracking-wide opacity-70"
+      },
+      "imports": [
+        "https://fonts.googleapis.com/css2?family=Unbounded:wght@300;400;600;700&family=Rajdhani:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+      ]
+    },
+    "colors": {
+      "palette": {
+        "background": {
+          "default": "#050B0A",
+          "surface": "#0C1614",
+          "surface_highlight": "#13201D"
+        },
+        "primary": {
+          "DEFAULT": "#22C55E",
+          "glow": "#4ADE80",
+          "dim": "#15803D"
+        },
+        "secondary": {
+          "DEFAULT": "#06B6D4",
+          "glow": "#22D3EE",
+          "dim": "#0E7490"
+        },
+        "accent": {
+          "DEFAULT": "#EAB308",
+          "glow": "#FACC15"
+        },
+        "text": {
+          "primary": "#F0FDF4",
+          "secondary": "#94A3B8",
+          "muted": "#475569"
+        },
+        "border": {
+          "default": "rgba(34, 197, 94, 0.2)",
+          "active": "rgba(34, 197, 94, 0.6)"
+        }
+      },
+      "usage": {
+        "success": "#22C55E",
+        "error": "#EF4444",
+        "warning": "#F59E0B",
+        "info": "#06B6D4"
+      }
+    },
+    "layout": {
+      "grid_system": "Bento Grid",
+      "spacing": "Relaxed (2x standard)",
+      "container_width": "max-w-7xl",
+      "border_radius": {
+        "default": "rounded-none",
+        "card": "rounded-xl",
+        "button": "rounded-md"
+      }
+    },
+    "components": {
+      "buttons": {
+        "primary": "bg-primary text-black font-bold uppercase tracking-widest hover:bg-primary-glow transition-all duration-300 shadow-[0_0_15px_rgba(34,197,94,0.4)]",
+        "secondary": "bg-transparent border border-primary/40 text-primary hover:bg-primary/10 transition-all duration-300 uppercase tracking-widest",
+        "ghost": "text-gray-400 hover:text-white transition-colors"
+      },
+      "cards": {
+        "style": "Glassmorphism with 'Moss' Tint",
+        "classes": "bg-black/40 backdrop-blur-xl border border-white/5 hover:border-primary/30 transition-all duration-500 group relative overflow-hidden"
+      },
+      "inputs": {
+        "style": "Terminal Line",
+        "classes": "bg-white/5 border-b border-white/20 focus:border-primary focus:ring-0 rounded-t-sm px-4 py-3 transition-all placeholder:text-gray-600 text-white"
+      }
+    },
+    "visual_enhancers": {
+      "texture": "Noise overlay (opacity-5) on all solid backgrounds to prevent banding.",
+      "glows": "Use localized drop-shadows on text and borders: drop-shadow-[0_0_8px_rgba(34,197,94,0.5)]",
+      "gradients": "Subtle radial gradients (green/cyan) behind key elements to create depth. NO linear gradients on buttons."
+    }
+  },
+  "assets": {
+    "images": {
+      "hero_background": {
+        "url": "https://images.unsplash.com/photo-1763953247506-a3b2ace52634?crop=entropy&cs=srgb&fm=jpg&q=85",
+        "alt": "Bioluminescent forest fireflies",
+        "usage": "Full screen hero background with heavy dark overlay (bg-black/70)"
+      },
+      "marketplace_header": {
+        "url": "https://images.unsplash.com/photo-1762279388979-6a430989284c?crop=entropy&cs=srgb&fm=jpg&q=85",
+        "alt": "Abstract digital network green",
+        "usage": "Header background for trading section"
+      },
+      "auth_background": {
+        "url": "https://images.unsplash.com/photo-1714330859170-695ea7edd2ba?crop=entropy&cs=srgb&fm=jpg&q=85",
+        "alt": "Dark sunset solar panels",
+        "usage": "Split screen background for login/signup"
+      },
+      "feature_card_1": {
+        "url": "https://images.unsplash.com/photo-1763321402439-41eb2a0c7e7b?crop=entropy&cs=srgb&fm=jpg&q=85",
+        "alt": "Glowing mushrooms",
+        "usage": "Icon/Visual for 'Nature Backed' feature"
+      }
+    },
+    "icons": {
+      "library": "phosphor-react",
+      "style": "Duotone or Thin",
+      "color": "Text-Primary (Green-400)"
+    }
+  },
+  "implementation_guide": {
+    "tech_stack": {
+      "frontend": "React, Tailwind CSS, Framer Motion, Recharts",
+      "backend": "FastAPI, MongoDB",
+      "web3": "Ethers.js / Wagmi (implied)"
+    },
+    "animations": {
+      "page_transition": "Opacity fade + subtle y-axis slide (10px)",
+      "hover_effects": "Scale 1.02 + Glow intensity increase",
+      "loading": "Pulse effect on skeletons, 'Scanning' line effect on tables"
+    },
+    "accessibility": {
+      "contrast_check": "Ensure Green-400 text is only used on very dark backgrounds. Use Green-600 for white backgrounds.",
+      "focus_states": "Visible ring-2 ring-primary ring-offset-2 ring-offset-black"
+    },
+    "universal_guidelines": [
+      "Do NOT use 'Inter' font. Use 'Rajdhani' for UI and 'Unbounded' for Headings.",
+      "Do NOT use generic gradients. Use 'Noise' texture overlays.",
+      "Do NOT center text by default. Use asymmetric layouts.",
+      "Always add 'data-testid' to interactive elements.",
+      "Use 'sonner' for toast notifications.",
+      "Components must be named exports."
+    ]
+  }
+}
