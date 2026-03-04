@@ -4,7 +4,7 @@ import json
 from datetime import datetime
 
 class CarbonChainAPITester:
-    def __init__(self, base_url="https://eco-token-verify.preview.emergentagent.com"):
+    def __init__(self, base_url="https://1259418e-b022-4c41-b59a-e35f55699a28.preview.emergentagent.com"):
         self.base_url = base_url
         self.admin_token = None
         self.user_token = None
@@ -294,6 +294,177 @@ class CarbonChainAPITester:
         
         return success
 
+    def test_opensea_style_endpoints(self):
+        """Test new OpenSea-style marketplace endpoints"""
+        print("\n🖼️ Testing OpenSea-style Endpoints...")
+        
+        all_passed = True
+        
+        # Test explore endpoint
+        success, data, _ = self.run_test(
+            "Explore Tokens (All)",
+            "GET",
+            "/api/explore",
+            200
+        )
+        if not success:
+            all_passed = False
+        elif data and 'tokens' in data:
+            print(f"   Found {len(data['tokens'])} tokens in explore")
+            
+            # Test explore with filters
+            success, _, _ = self.run_test(
+                "Explore with Collection Filter",
+                "GET", 
+                "/api/explore?collection=Verdant%20Canopy",
+                200
+            )
+            if not success:
+                all_passed = False
+                
+            # Test explore with search
+            success, _, _ = self.run_test(
+                "Explore with Search",
+                "GET",
+                "/api/explore?search=tree&sort_by=price_low",
+                200
+            )
+            if not success:
+                all_passed = False
+        
+        # Get a token for detailed testing
+        if data and data.get('tokens'):
+            test_token_id = data['tokens'][0]['token_id']
+            print(f"   Using token {test_token_id} for detailed testing")
+            
+            # Test token detail
+            success, detail_data, _ = self.run_test(
+                "Token Detail",
+                "GET",
+                f"/api/tokens/{test_token_id}/detail",
+                200
+            )
+            if not success:
+                all_passed = False
+            else:
+                print(f"   Token detail loaded: {detail_data.get('token', {}).get('quantity', 0):.2f} credits")
+            
+            # Test favorites (requires auth)
+            success, _, _ = self.run_test(
+                "Toggle Favorite",
+                "POST",
+                f"/api/tokens/{test_token_id}/favorite",
+                200,
+                None,
+                self.user_token
+            )
+            if not success:
+                all_passed = False
+                
+            # Get favorites list
+            success, fav_data, _ = self.run_test(
+                "Get Favorites List",
+                "GET",
+                "/api/favorites",
+                200,
+                None,
+                self.user_token
+            )
+            if not success:
+                all_passed = False
+            else:
+                print(f"   User has {len(fav_data.get('tokens', []))} favorites")
+            
+            # Test making an offer (only if not owner)
+            token_owner = detail_data.get('token', {}).get('owner_id')
+            if token_owner and token_owner != self._get_current_user_id():
+                offer_data = {
+                    "price": 25.00,
+                    "message": "Test offer from automated testing"
+                }
+                success, _, _ = self.run_test(
+                    "Make Offer",
+                    "POST",
+                    f"/api/tokens/{test_token_id}/offer",
+                    200,
+                    offer_data,
+                    self.user_token
+                )
+                if not success:
+                    all_passed = False
+        
+        # Test collections endpoint
+        success, collections_data, _ = self.run_test(
+            "Get Collections",
+            "GET",
+            "/api/collections",
+            200
+        )
+        if not success:
+            all_passed = False
+        elif collections_data:
+            print(f"   Found {len(collections_data.get('collections', []))} collections")
+        
+        # Test activity feed
+        success, activity_data, _ = self.run_test(
+            "Activity Feed", 
+            "GET",
+            "/api/activity",
+            200
+        )
+        if not success:
+            all_passed = False
+        elif activity_data:
+            print(f"   Activity feed has {len(activity_data.get('activities', []))} events")
+        
+        # Test offers received (requires auth)
+        success, offers_data, _ = self.run_test(
+            "Received Offers",
+            "GET",
+            "/api/offers/received",
+            200,
+            None,
+            self.user_token
+        )
+        if not success:
+            all_passed = False
+        elif offers_data:
+            print(f"   User has {len(offers_data.get('offers', []))} received offers")
+        
+        # Test user profile (get current user's profile)
+        current_user_id = self._get_current_user_id()
+        if current_user_id:
+            success, profile_data, _ = self.run_test(
+                "User Profile",
+                "GET", 
+                f"/api/users/{current_user_id}/profile",
+                200
+            )
+            if not success:
+                all_passed = False
+            elif profile_data:
+                user_info = profile_data.get('user', {})
+                print(f"   Profile loaded for {user_info.get('name', 'Unknown')} with {len(profile_data.get('tokens', []))} tokens")
+        
+        return all_passed
+
+    def _get_current_user_id(self):
+        """Helper to get current user ID"""
+        try:
+            success, data, _ = self.run_test(
+                "Get Current User (Helper)",
+                "GET",
+                "/api/auth/me", 
+                200,
+                None,
+                self.user_token
+            )
+            if success and data:
+                return data.get('user_id')
+        except:
+            pass
+        return None
+
 def main():
     print("🚀 Starting CarbonChain API Tests...")
     print("=" * 50)
@@ -331,6 +502,9 @@ def main():
     
     # 8. Wallet connection
     tests_passed.append(tester.test_wallet_connection())
+    
+    # 9. OpenSea-style endpoints (NEW)
+    tests_passed.append(tester.test_opensea_style_endpoints())
     
     # Print summary
     print("\n" + "=" * 50)

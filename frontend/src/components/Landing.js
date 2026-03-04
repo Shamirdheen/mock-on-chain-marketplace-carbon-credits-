@@ -44,7 +44,7 @@ export default function Landing() {
               Start Trading
             </Link>
             <Link to="/auth" className="btn-secondary px-8 py-3 rounded-md text-sm" data-testid="hero-cta-secondary">
-              Upload Proof
+              Explore Collection
             </Link>
           </div>
         </motion.div>

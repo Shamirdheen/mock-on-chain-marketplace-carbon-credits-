@@ -10,6 +10,10 @@ import MyTokens from './components/MyTokens';
 import Leaderboard from './components/Leaderboard';
 import AdminPanel from './components/AdminPanel';
 import MarketTrends from './components/MarketTrends';
+import Explore from './components/Explore';
+import TokenDetail from './components/TokenDetail';
+import Activity from './components/Activity';
+import UserProfile from './components/UserProfile';
 import './App.css';
 
 const API = process.env.REACT_APP_BACKEND_URL;
@@ -42,8 +46,10 @@ function NavBar() {
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const navItems = user ? [
-    { path: '/dashboard', label: 'Dashboard' },
+    { path: '/explore', label: 'Explore' },
     { path: '/marketplace', label: 'Marketplace' },
+    { path: '/activity', label: 'Activity' },
+    { path: '/dashboard', label: 'Dashboard' },
     { path: '/upload', label: 'Upload Proof' },
     { path: '/tokens', label: 'My Tokens' },
     { path: '/leaderboard', label: 'Leaderboard' },
@@ -197,8 +203,12 @@ export default function App() {
           <div className="noise-overlay" />
           <NavBar />
           <Routes>
-            <Route path="/" element={user ? <Navigate to="/dashboard" /> : <Landing />} />
-            <Route path="/auth" element={user ? <Navigate to="/dashboard" /> : <Auth />} />
+            <Route path="/" element={user ? <Navigate to="/explore" /> : <Landing />} />
+            <Route path="/auth" element={user ? <Navigate to="/explore" /> : <Auth />} />
+            <Route path="/explore" element={<ProtectedRoute><Explore /></ProtectedRoute>} />
+            <Route path="/token/:tokenId" element={<ProtectedRoute><TokenDetail /></ProtectedRoute>} />
+            <Route path="/activity" element={<ProtectedRoute><Activity /></ProtectedRoute>} />
+            <Route path="/profile/:userId" element={<ProtectedRoute><UserProfile /></ProtectedRoute>} />
             <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
             <Route path="/marketplace" element={<ProtectedRoute><Marketplace /></ProtectedRoute>} />
             <Route path="/upload" element={<ProtectedRoute><UploadProof /></ProtectedRoute>} />

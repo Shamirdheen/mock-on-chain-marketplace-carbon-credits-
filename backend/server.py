@@ -39,6 +39,9 @@ tokens_col = db["tokens"]
 listings_col = db["listings"]
 transactions_col = db["transactions"]
 market_data_col = db["market_data"]
+offers_col = db["offers"]
+favorites_col = db["favorites"]
+activities_col = db["activities"]
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 security = HTTPBearer()
@@ -81,6 +84,13 @@ class BuyRequest(BaseModel):
 class RetireRequest(BaseModel):
     quantity: float
     reason: str = ""
+
+class MakeOfferRequest(BaseModel):
+    price: float
+    message: str = ""
+
+class OfferActionRequest(BaseModel):
+    action: str  # accept or reject
 
 # ============ AUTH HELPERS ============
 
@@ -143,6 +153,9 @@ def seed_data():
     tokens_col.create_index("token_id", unique=True)
     listings_col.create_index("listing_id", unique=True)
     transactions_col.create_index("tx_id", unique=True)
+    offers_col.create_index("offer_id", unique=True)
+    activities_col.create_index("created_at", expireAfterSeconds=604800)
+    favorites_col.create_index([("user_id", 1), ("token_id", 1)], unique=True)
 
     if users_col.count_documents({}) == 0:
         admin_id = str(uuid.uuid4())
@@ -180,6 +193,18 @@ def seed_data():
             demo_users.append(uid)
 
         proof_types = ["tree_planting", "solar_energy", "reforestation", "certificate"]
+        token_images = {
+            "tree_planting": "https://images.unsplash.com/photo-1542601906990-b4d3fb778b09?w=600&q=80",
+            "solar_energy": "https://images.unsplash.com/photo-1509391366360-2e959784a276?w=600&q=80",
+            "reforestation": "https://images.unsplash.com/photo-1448375240586-882707db888b?w=600&q=80",
+            "certificate": "https://images.unsplash.com/photo-1532996122724-e3c354a0b15b?w=600&q=80",
+        }
+        collection_names = {
+            "tree_planting": "Verdant Canopy",
+            "solar_energy": "Solar Harvest",
+            "reforestation": "Ancient Forests",
+            "certificate": "Gold Standard",
+        }
         for i, uid in enumerate(demo_users):
             pt = proof_types[i % len(proof_types)]
             pid = str(uuid.uuid4())
@@ -205,6 +230,7 @@ def seed_data():
             })
 
             tid = str(uuid.uuid4())
+            created_at = (datetime.now(timezone.utc) - timedelta(days=random.randint(5, 60))).isoformat()
             tokens_col.insert_one({
                 "token_id": tid,
                 "proof_id": pid,
@@ -218,7 +244,12 @@ def seed_data():
                 "blockchain_hash": generate_blockchain_hash(),
                 "contract_address": f"0x{''.join(random.choices('0123456789abcdef', k=40))}",
                 "status": "active",
-                "created_at": (datetime.now(timezone.utc) - timedelta(days=random.randint(5, 60))).isoformat()
+                "image_url": token_images.get(pt, ""),
+                "collection": collection_names.get(pt, "Other"),
+                "rarity": random.choice(["common", "uncommon", "rare", "legendary"]),
+                "views": random.randint(10, 500),
+                "favorites_count": random.randint(0, 50),
+                "created_at": created_at,
             })
 
             lid = str(uuid.uuid4())
@@ -254,17 +285,52 @@ def seed_data():
             seller = random.choice([u for u in demo_users if u != buyer])
             qty = round(random.uniform(0.5, 5), 4)
             price = round(get_market_price() * qty, 2)
+            tx_time = (now - timedelta(days=random.randint(1, 60), hours=random.randint(0, 23))).isoformat()
+            tx_type = random.choice(["buy", "sell", "retire"])
+            tx_id = str(uuid.uuid4())
             transactions_col.insert_one({
-                "tx_id": str(uuid.uuid4()),
-                "type": random.choice(["buy", "sell", "retire"]),
+                "tx_id": tx_id,
+                "type": tx_type,
                 "buyer_id": buyer,
                 "seller_id": seller,
                 "quantity": qty,
                 "price": price,
                 "blockchain_hash": generate_blockchain_hash(),
                 "status": "completed",
-                "created_at": (now - timedelta(days=random.randint(1, 60), hours=random.randint(0, 23))).isoformat()
+                "created_at": tx_time,
             })
+            buyer_info = users_col.find_one({"user_id": buyer}, {"_id": 0, "name": 1})
+            seller_info = users_col.find_one({"user_id": seller}, {"_id": 0, "name": 1})
+            activities_col.insert_one({
+                "activity_id": str(uuid.uuid4()),
+                "type": tx_type,
+                "from_user": seller_info["name"] if seller_info else "Unknown",
+                "from_id": seller,
+                "to_user": buyer_info["name"] if buyer_info else "Unknown",
+                "to_id": buyer,
+                "quantity": qty,
+                "price": price,
+                "blockchain_hash": generate_blockchain_hash(),
+                "created_at": tx_time,
+            })
+
+        # Seed some offers
+        for _ in range(8):
+            offerer = random.choice(demo_users)
+            all_tokens = list(tokens_col.find({"owner_id": {"$ne": offerer}}, {"_id": 0, "token_id": 1, "owner_id": 1}))
+            if all_tokens:
+                target = random.choice(all_tokens)
+                offers_col.insert_one({
+                    "offer_id": str(uuid.uuid4()),
+                    "token_id": target["token_id"],
+                    "offerer_id": offerer,
+                    "owner_id": target["owner_id"],
+                    "price": round(get_market_price() * random.uniform(0.8, 1.2), 2),
+                    "message": random.choice(["Interested in this credit!", "Great project, would love to acquire.", "Fair offer for quality credits."]),
+                    "status": random.choice(["pending", "pending", "accepted", "rejected"]),
+                    "blockchain_hash": generate_blockchain_hash(),
+                    "created_at": (now - timedelta(days=random.randint(1, 20))).isoformat(),
+                })
 
 # ============ HEALTH ============
 
@@ -703,3 +769,374 @@ def get_pending_proofs(user=Depends(require_admin)):
         p["owner_name"] = owner["name"] if owner else "Unknown"
         p["owner_email"] = owner["email"] if owner else ""
     return {"proofs": proofs}
+
+# ============ EXPLORE / BROWSE (OpenSea-style) ============
+
+@app.get("/api/explore")
+def explore_tokens(
+    collection: Optional[str] = None,
+    proof_type: Optional[str] = None,
+    sort_by: Optional[str] = "recent",
+    min_price: Optional[float] = None,
+    max_price: Optional[float] = None,
+    search: Optional[str] = None,
+    rarity: Optional[str] = None,
+):
+    query = {"status": "active"}
+    if collection:
+        query["collection"] = collection
+    if rarity:
+        query["rarity"] = rarity
+
+    tokens = list(tokens_col.find(query, {"_id": 0}))
+
+    for t in tokens:
+        proof = proofs_col.find_one({"proof_id": t.get("proof_id")}, {"_id": 0})
+        owner = users_col.find_one({"user_id": t["owner_id"]}, {"_id": 0, "name": 1, "wallet_address": 1})
+        listing = listings_col.find_one({"token_id": t["token_id"], "status": "active", "remaining_quantity": {"$gt": 0}}, {"_id": 0})
+
+        t["proof_title"] = proof.get("title", "") if proof else ""
+        t["proof_type"] = proof.get("proof_type", "") if proof else ""
+        t["description"] = proof.get("description", "") if proof else ""
+        t["location"] = proof.get("location", "") if proof else ""
+        t["owner_name"] = owner.get("name", "Unknown") if owner else "Unknown"
+        t["owner_wallet"] = owner.get("wallet_address", "") if owner else ""
+        t["listing"] = listing
+        t["current_price"] = listing["price_per_unit"] if listing else None
+        t["is_listed"] = listing is not None
+
+        if not t.get("image_url"):
+            type_images = {
+                "tree_planting": "https://images.unsplash.com/photo-1542601906990-b4d3fb778b09?w=600&q=80",
+                "solar_energy": "https://images.unsplash.com/photo-1509391366360-2e959784a276?w=600&q=80",
+                "reforestation": "https://images.unsplash.com/photo-1448375240586-882707db888b?w=600&q=80",
+                "certificate": "https://images.unsplash.com/photo-1532996122724-e3c354a0b15b?w=600&q=80",
+            }
+            t["image_url"] = type_images.get(t.get("proof_type"), "")
+
+    if proof_type:
+        tokens = [t for t in tokens if t.get("proof_type") == proof_type]
+    if search:
+        s = search.lower()
+        tokens = [t for t in tokens if s in t.get("proof_title", "").lower() or s in t.get("description", "").lower() or s in t.get("location", "").lower() or s in t.get("collection", "").lower()]
+    if min_price is not None:
+        tokens = [t for t in tokens if t.get("current_price") and t["current_price"] >= min_price]
+    if max_price is not None:
+        tokens = [t for t in tokens if t.get("current_price") and t["current_price"] <= max_price]
+
+    if sort_by == "price_low":
+        tokens.sort(key=lambda x: x.get("current_price") or 99999)
+    elif sort_by == "price_high":
+        tokens.sort(key=lambda x: -(x.get("current_price") or 0))
+    elif sort_by == "popular":
+        tokens.sort(key=lambda x: -(x.get("views", 0) + x.get("favorites_count", 0)))
+    else:
+        tokens.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+
+    collections = list(tokens_col.aggregate([
+        {"$match": {"status": "active"}},
+        {"$group": {"_id": "$collection", "count": {"$sum": 1}}},
+        {"$sort": {"count": -1}}
+    ]))
+    coll_list = [{"name": c["_id"], "count": c["count"]} for c in collections if c["_id"]]
+
+    return {
+        "tokens": tokens,
+        "total": len(tokens),
+        "collections": coll_list,
+        "market_price": get_market_price(),
+    }
+
+# ============ TOKEN DETAIL (OpenSea-style) ============
+
+@app.get("/api/tokens/{token_id}/detail")
+def get_token_detail(token_id: str):
+    token = tokens_col.find_one({"token_id": token_id}, {"_id": 0})
+    if not token:
+        raise HTTPException(status_code=404, detail="Token not found")
+
+    tokens_col.update_one({"token_id": token_id}, {"$inc": {"views": 1}})
+
+    proof = proofs_col.find_one({"proof_id": token.get("proof_id")}, {"_id": 0})
+    owner = users_col.find_one({"user_id": token["owner_id"]}, {"_id": 0, "name": 1, "wallet_address": 1, "user_id": 1})
+    original_owner = users_col.find_one({"user_id": token.get("original_owner_id")}, {"_id": 0, "name": 1, "wallet_address": 1, "user_id": 1})
+    listing = listings_col.find_one({"token_id": token_id, "status": "active", "remaining_quantity": {"$gt": 0}}, {"_id": 0})
+
+    tx_history = list(transactions_col.find(
+        {"$or": [{"token_id": token_id}, {"listing_id": {"$exists": True}}]},
+        {"_id": 0}
+    ).sort("created_at", -1).limit(20))
+    for tx in tx_history:
+        b = users_col.find_one({"user_id": tx.get("buyer_id")}, {"_id": 0, "name": 1})
+        s = users_col.find_one({"user_id": tx.get("seller_id")}, {"_id": 0, "name": 1})
+        tx["buyer_name"] = b["name"] if b else "Unknown"
+        tx["seller_name"] = s["name"] if s else "Unknown"
+
+    token_offers = list(offers_col.find({"token_id": token_id}, {"_id": 0}).sort("created_at", -1))
+    for o in token_offers:
+        off = users_col.find_one({"user_id": o["offerer_id"]}, {"_id": 0, "name": 1, "wallet_address": 1})
+        o["offerer_name"] = off["name"] if off else "Unknown"
+        o["offerer_wallet"] = off.get("wallet_address", "") if off else ""
+
+    fav_count = favorites_col.count_documents({"token_id": token_id})
+
+    if not token.get("image_url"):
+        pt = proof.get("proof_type", "") if proof else ""
+        type_images = {
+            "tree_planting": "https://images.unsplash.com/photo-1542601906990-b4d3fb778b09?w=600&q=80",
+            "solar_energy": "https://images.unsplash.com/photo-1509391366360-2e959784a276?w=600&q=80",
+            "reforestation": "https://images.unsplash.com/photo-1448375240586-882707db888b?w=600&q=80",
+            "certificate": "https://images.unsplash.com/photo-1532996122724-e3c354a0b15b?w=600&q=80",
+        }
+        token["image_url"] = type_images.get(pt, "")
+
+    return {
+        "token": token,
+        "proof": {k: v for k, v in (proof or {}).items() if k != "user_id"} if proof else None,
+        "owner": owner,
+        "original_owner": original_owner,
+        "listing": listing,
+        "offers": token_offers,
+        "transaction_history": tx_history,
+        "favorites_count": fav_count,
+        "market_price": get_market_price(),
+    }
+
+# ============ OFFERS ============
+
+@app.post("/api/tokens/{token_id}/offer")
+def make_offer(token_id: str, req: MakeOfferRequest, user=Depends(get_current_user)):
+    token = tokens_col.find_one({"token_id": token_id}, {"_id": 0})
+    if not token:
+        raise HTTPException(status_code=404, detail="Token not found")
+    if token["owner_id"] == user["user_id"]:
+        raise HTTPException(status_code=400, detail="Cannot make offer on your own token")
+
+    offer_id = str(uuid.uuid4())
+    offers_col.insert_one({
+        "offer_id": offer_id,
+        "token_id": token_id,
+        "offerer_id": user["user_id"],
+        "owner_id": token["owner_id"],
+        "price": req.price,
+        "message": req.message,
+        "status": "pending",
+        "blockchain_hash": generate_blockchain_hash(),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+
+    offerer = users_col.find_one({"user_id": user["user_id"]}, {"_id": 0, "name": 1})
+    owner = users_col.find_one({"user_id": token["owner_id"]}, {"_id": 0, "name": 1})
+    activities_col.insert_one({
+        "activity_id": str(uuid.uuid4()),
+        "type": "offer",
+        "from_user": offerer["name"] if offerer else "Unknown",
+        "from_id": user["user_id"],
+        "to_user": owner["name"] if owner else "Unknown",
+        "to_id": token["owner_id"],
+        "token_id": token_id,
+        "price": req.price,
+        "blockchain_hash": generate_blockchain_hash(),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+
+    return {"offer_id": offer_id, "message": "Offer submitted"}
+
+@app.get("/api/offers/received")
+def get_received_offers(user=Depends(get_current_user)):
+    offers = list(offers_col.find({"owner_id": user["user_id"]}, {"_id": 0}).sort("created_at", -1))
+    for o in offers:
+        off = users_col.find_one({"user_id": o["offerer_id"]}, {"_id": 0, "name": 1})
+        token = tokens_col.find_one({"token_id": o["token_id"]}, {"_id": 0})
+        proof = proofs_col.find_one({"proof_id": token.get("proof_id")}, {"_id": 0, "title": 1}) if token else None
+        o["offerer_name"] = off["name"] if off else "Unknown"
+        o["token_title"] = proof["title"] if proof else "Carbon Credit"
+    return {"offers": offers}
+
+@app.put("/api/offers/{offer_id}/action")
+def offer_action(offer_id: str, req: OfferActionRequest, user=Depends(get_current_user)):
+    offer = offers_col.find_one({"offer_id": offer_id, "owner_id": user["user_id"]}, {"_id": 0})
+    if not offer:
+        raise HTTPException(status_code=404, detail="Offer not found")
+    if offer["status"] != "pending":
+        raise HTTPException(status_code=400, detail="Offer already processed")
+
+    if req.action == "accept":
+        token = tokens_col.find_one({"token_id": offer["token_id"]}, {"_id": 0})
+        if not token or token["available_quantity"] <= 0:
+            raise HTTPException(status_code=400, detail="No available quantity to transfer")
+
+        transfer_qty = min(token["available_quantity"], 1.0)
+        blockchain_hash = generate_blockchain_hash()
+
+        existing = tokens_col.find_one({"proof_id": token["proof_id"], "owner_id": offer["offerer_id"]}, {"_id": 0})
+        if existing:
+            tokens_col.update_one({"token_id": existing["token_id"]}, {"$inc": {"quantity": transfer_qty, "available_quantity": transfer_qty}})
+        else:
+            tokens_col.insert_one({
+                "token_id": str(uuid.uuid4()),
+                "proof_id": token["proof_id"],
+                "owner_id": offer["offerer_id"],
+                "original_owner_id": token["original_owner_id"],
+                "quantity": transfer_qty,
+                "available_quantity": transfer_qty,
+                "retired_quantity": 0,
+                "listed_quantity": 0,
+                "price_at_mint": token["price_at_mint"],
+                "blockchain_hash": blockchain_hash,
+                "contract_address": token["contract_address"],
+                "status": "active",
+                "image_url": token.get("image_url", ""),
+                "collection": token.get("collection", ""),
+                "rarity": token.get("rarity", "common"),
+                "views": 0,
+                "favorites_count": 0,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            })
+
+        tokens_col.update_one({"token_id": offer["token_id"]}, {"$inc": {"available_quantity": -transfer_qty, "quantity": -transfer_qty}})
+        users_col.update_one({"user_id": offer["offerer_id"]}, {"$inc": {"total_credits": transfer_qty}})
+        users_col.update_one({"user_id": user["user_id"]}, {"$inc": {"total_credits": -transfer_qty}})
+
+        transactions_col.insert_one({
+            "tx_id": str(uuid.uuid4()),
+            "type": "buy",
+            "buyer_id": offer["offerer_id"],
+            "seller_id": user["user_id"],
+            "token_id": offer["token_id"],
+            "quantity": transfer_qty,
+            "price": offer["price"],
+            "blockchain_hash": blockchain_hash,
+            "status": "completed",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+
+        offerer = users_col.find_one({"user_id": offer["offerer_id"]}, {"_id": 0, "name": 1})
+        activities_col.insert_one({
+            "activity_id": str(uuid.uuid4()),
+            "type": "sale",
+            "from_user": user["name"],
+            "from_id": user["user_id"],
+            "to_user": offerer["name"] if offerer else "Unknown",
+            "to_id": offer["offerer_id"],
+            "token_id": offer["token_id"],
+            "price": offer["price"],
+            "quantity": transfer_qty,
+            "blockchain_hash": blockchain_hash,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+
+    offers_col.update_one({"offer_id": offer_id}, {"$set": {"status": "accepted" if req.action == "accept" else "rejected"}})
+    return {"message": f"Offer {req.action}ed"}
+
+# ============ FAVORITES ============
+
+@app.post("/api/tokens/{token_id}/favorite")
+def toggle_favorite(token_id: str, user=Depends(get_current_user)):
+    existing = favorites_col.find_one({"user_id": user["user_id"], "token_id": token_id})
+    if existing:
+        favorites_col.delete_one({"user_id": user["user_id"], "token_id": token_id})
+        tokens_col.update_one({"token_id": token_id}, {"$inc": {"favorites_count": -1}})
+        return {"favorited": False}
+    else:
+        favorites_col.insert_one({"user_id": user["user_id"], "token_id": token_id, "created_at": datetime.now(timezone.utc).isoformat()})
+        tokens_col.update_one({"token_id": token_id}, {"$inc": {"favorites_count": 1}})
+        return {"favorited": True}
+
+@app.get("/api/favorites")
+def get_favorites(user=Depends(get_current_user)):
+    favs = list(favorites_col.find({"user_id": user["user_id"]}, {"_id": 0}))
+    token_ids = [f["token_id"] for f in favs]
+    tokens = list(tokens_col.find({"token_id": {"$in": token_ids}}, {"_id": 0}))
+    for t in tokens:
+        proof = proofs_col.find_one({"proof_id": t.get("proof_id")}, {"_id": 0, "title": 1, "proof_type": 1, "location": 1})
+        owner = users_col.find_one({"user_id": t["owner_id"]}, {"_id": 0, "name": 1})
+        listing = listings_col.find_one({"token_id": t["token_id"], "status": "active"}, {"_id": 0})
+        t["proof_title"] = proof.get("title", "") if proof else ""
+        t["proof_type"] = proof.get("proof_type", "") if proof else ""
+        t["location"] = proof.get("location", "") if proof else ""
+        t["owner_name"] = owner.get("name", "Unknown") if owner else "Unknown"
+        t["current_price"] = listing["price_per_unit"] if listing else None
+        t["is_listed"] = listing is not None
+    return {"tokens": tokens}
+
+# ============ ACTIVITY FEED ============
+
+@app.get("/api/activity")
+def get_activity():
+    activities = list(activities_col.find({}, {"_id": 0}).sort("created_at", -1).limit(50))
+    return {"activities": activities}
+
+# ============ USER PROFILE (Public) ============
+
+@app.get("/api/users/{user_id}/profile")
+def get_user_profile(user_id: str):
+    u = users_col.find_one({"user_id": user_id}, {"_id": 0, "password": 0})
+    if not u:
+        raise HTTPException(status_code=404, detail="User not found")
+    tokens = list(tokens_col.find({"owner_id": user_id}, {"_id": 0}))
+    for t in tokens:
+        proof = proofs_col.find_one({"proof_id": t.get("proof_id")}, {"_id": 0, "title": 1, "proof_type": 1, "location": 1})
+        listing = listings_col.find_one({"token_id": t["token_id"], "status": "active"}, {"_id": 0})
+        t["proof_title"] = proof.get("title", "") if proof else ""
+        t["proof_type"] = proof.get("proof_type", "") if proof else ""
+        t["location"] = proof.get("location", "") if proof else ""
+        t["current_price"] = listing["price_per_unit"] if listing else None
+        t["is_listed"] = listing is not None
+        if not t.get("image_url"):
+            type_images = {
+                "tree_planting": "https://images.unsplash.com/photo-1542601906990-b4d3fb778b09?w=600&q=80",
+                "solar_energy": "https://images.unsplash.com/photo-1509391366360-2e959784a276?w=600&q=80",
+                "reforestation": "https://images.unsplash.com/photo-1448375240586-882707db888b?w=600&q=80",
+                "certificate": "https://images.unsplash.com/photo-1532996122724-e3c354a0b15b?w=600&q=80",
+            }
+            t["image_url"] = type_images.get(t.get("proof_type"), "")
+
+    proofs_count = proofs_col.count_documents({"user_id": user_id, "status": "approved"})
+    return {
+        "user": {
+            "user_id": u["user_id"],
+            "name": u["name"],
+            "wallet_address": u.get("wallet_address", ""),
+            "total_credits": u.get("total_credits", 0),
+            "total_retired": u.get("total_retired", 0),
+            "created_at": u.get("created_at", ""),
+            "proofs_count": proofs_count,
+        },
+        "tokens": tokens,
+        "market_price": get_market_price(),
+    }
+
+# ============ COLLECTIONS ============
+
+@app.get("/api/collections")
+def get_collections():
+    pipeline = [
+        {"$match": {"status": "active"}},
+        {"$group": {
+            "_id": "$collection",
+            "count": {"$sum": 1},
+            "total_quantity": {"$sum": "$quantity"},
+            "image_url": {"$first": "$image_url"},
+        }},
+        {"$sort": {"count": -1}},
+    ]
+    collections = list(tokens_col.aggregate(pipeline))
+    result = []
+    for c in collections:
+        if c["_id"]:
+            floor_token = tokens_col.find_one({"collection": c["_id"], "status": "active"}, {"_id": 0, "token_id": 1})
+            floor_listing = None
+            if floor_token:
+                floor_listing = listings_col.find_one(
+                    {"token_id": floor_token["token_id"], "status": "active"},
+                    {"_id": 0, "price_per_unit": 1}
+                )
+            result.append({
+                "name": c["_id"],
+                "count": c["count"],
+                "total_quantity": round(c["total_quantity"], 4),
+                "image_url": c.get("image_url", ""),
+                "floor_price": floor_listing["price_per_unit"] if floor_listing else None,
+            })
+    return {"collections": result}
