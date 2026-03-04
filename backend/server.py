@@ -42,6 +42,9 @@ market_data_col = db["market_data"]
 offers_col = db["offers"]
 favorites_col = db["favorites"]
 activities_col = db["activities"]
+badges_col = db["badges"]
+certificates_col = db["certificates"]
+stakes_col = db["stakes"]
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 security = HTTPBearer()
@@ -91,6 +94,20 @@ class MakeOfferRequest(BaseModel):
 
 class OfferActionRequest(BaseModel):
     action: str  # accept or reject
+
+class StakeRequest(BaseModel):
+    token_id: str
+    quantity: float
+
+class UnstakeRequest(BaseModel):
+    stake_id: str
+
+class FootprintRequest(BaseModel):
+    electricity_kwh: float = 0
+    car_miles: float = 0
+    flights_hours: float = 0
+    meat_meals_per_week: float = 0
+    household_size: int = 1
 
 # ============ AUTH HELPERS ============
 
@@ -143,6 +160,71 @@ def get_market_price():
         return latest["price"]
     return 28.50
 
+def calculate_green_score(user_id: str):
+    """Dynamic eco reputation score 0-1000 based on multiple factors"""
+    u = users_col.find_one({"user_id": user_id}, {"_id": 0})
+    if not u:
+        return 0, {}
+
+    credits = u.get("total_credits", 0)
+    retired = u.get("total_retired", 0)
+    proofs_approved = proofs_col.count_documents({"user_id": user_id, "status": "approved"})
+    buy_count = transactions_col.count_documents({"buyer_id": user_id, "type": "buy"})
+    retire_count = transactions_col.count_documents({"buyer_id": user_id, "type": "retire"})
+    staked = sum(s.get("quantity", 0) for s in stakes_col.find({"user_id": user_id, "status": "active"}, {"_id": 0}))
+    days_active = 0
+    if u.get("created_at"):
+        try:
+            created = datetime.fromisoformat(u["created_at"].replace("Z", "+00:00"))
+            days_active = (datetime.now(timezone.utc) - created).days
+        except Exception:
+            days_active = 30
+
+    # Score components
+    retire_score = min(300, retired * 30)        # Max 300 - retiring is highest value
+    proof_score = min(200, proofs_approved * 50)  # Max 200
+    hold_score = min(150, credits * 5)            # Max 150
+    stake_score = min(150, staked * 20)           # Max 150
+    trade_score = min(100, buy_count * 10)        # Max 100
+    loyalty_score = min(100, days_active * 0.3)   # Max 100
+
+    total = int(retire_score + proof_score + hold_score + stake_score + trade_score + loyalty_score)
+    total = min(1000, total)
+
+    breakdown = {
+        "retire": round(retire_score),
+        "proofs": round(proof_score),
+        "holdings": round(hold_score),
+        "staking": round(stake_score),
+        "trading": round(trade_score),
+        "loyalty": round(loyalty_score),
+    }
+
+    return total, breakdown
+
+def get_impact_equivalents(tonnes_co2: float):
+    """Convert tonnes CO2 to real-world impact equivalents"""
+    return {
+        "trees_planted": round(tonnes_co2 * 50),         # ~50 trees absorb 1 tonne/year
+        "cars_off_road_days": round(tonnes_co2 * 80),     # avg car = 4.6t/year = ~80 days per tonne
+        "flights_offset_hours": round(tonnes_co2 * 4, 1), # ~0.25t per flight hour
+        "homes_powered_days": round(tonnes_co2 * 42),     # avg home = ~8.7t/year = ~42 days per tonne
+        "ocean_plastic_kg": round(tonnes_co2 * 15),       # rough equivalent
+        "meals_offset": round(tonnes_co2 * 400),          # ~2.5kg CO2 per meat meal
+    }
+
+BADGE_DEFINITIONS = [
+    {"id": "first_proof", "name": "Genesis Prover", "desc": "Submitted your first carbon proof", "icon": "leaf", "condition": lambda uid: proofs_col.count_documents({"user_id": uid}) >= 1},
+    {"id": "first_retire", "name": "First Burn", "desc": "Retired your first carbon credits", "icon": "flame", "condition": lambda uid: transactions_col.count_documents({"buyer_id": uid, "type": "retire"}) >= 1},
+    {"id": "trader_10", "name": "Active Trader", "desc": "Completed 10 trades", "icon": "arrow-left-right", "condition": lambda uid: transactions_col.count_documents({"$or": [{"buyer_id": uid}, {"seller_id": uid}], "type": "buy"}) >= 10},
+    {"id": "retire_10", "name": "Carbon Warrior", "desc": "Retired 10+ tonnes of CO2", "icon": "shield", "condition": lambda uid: (users_col.find_one({"user_id": uid}, {"_id": 0}) or {}).get("total_retired", 0) >= 10},
+    {"id": "green_100", "name": "Green Century", "desc": "Reached Green Score of 100+", "icon": "award", "condition": lambda uid: calculate_green_score(uid)[0] >= 100},
+    {"id": "green_500", "name": "Eco Champion", "desc": "Reached Green Score of 500+", "icon": "crown", "condition": lambda uid: calculate_green_score(uid)[0] >= 500},
+    {"id": "staker", "name": "Diamond Hands", "desc": "Staked credits for green rewards", "icon": "lock", "condition": lambda uid: stakes_col.count_documents({"user_id": uid}) >= 1},
+    {"id": "collector_5", "name": "Collector", "desc": "Own 5+ different tokens", "icon": "grid", "condition": lambda uid: tokens_col.count_documents({"owner_id": uid}) >= 5},
+    {"id": "whale", "name": "Carbon Whale", "desc": "Hold 100+ total credits", "icon": "trending-up", "condition": lambda uid: (users_col.find_one({"user_id": uid}, {"_id": 0}) or {}).get("total_credits", 0) >= 100},
+]
+
 # ============ SEED DATA ============
 
 @app.on_event("startup")
@@ -156,6 +238,9 @@ def seed_data():
     offers_col.create_index("offer_id", unique=True)
     activities_col.create_index("created_at", expireAfterSeconds=604800)
     favorites_col.create_index([("user_id", 1), ("token_id", 1)], unique=True)
+    badges_col.create_index([("user_id", 1), ("badge_id", 1)], unique=True)
+    certificates_col.create_index("cert_id", unique=True)
+    stakes_col.create_index("stake_id", unique=True)
 
     if users_col.count_documents({}) == 0:
         admin_id = str(uuid.uuid4())
@@ -331,6 +416,60 @@ def seed_data():
                     "blockchain_hash": generate_blockchain_hash(),
                     "created_at": (now - timedelta(days=random.randint(1, 20))).isoformat(),
                 })
+
+        # Seed stakes
+        for uid in demo_users[:2]:
+            user_tokens = list(tokens_col.find({"owner_id": uid, "available_quantity": {"$gt": 0.5}}, {"_id": 0}))
+            if user_tokens:
+                t = user_tokens[0]
+                stake_qty = round(t["available_quantity"] * 0.3, 4)
+                started = (now - timedelta(days=random.randint(5, 30))).isoformat()
+                stakes_col.insert_one({
+                    "stake_id": str(uuid.uuid4()),
+                    "user_id": uid,
+                    "token_id": t["token_id"],
+                    "quantity": stake_qty,
+                    "apy": 5.0,
+                    "rewards_earned": round(stake_qty * 0.05 * random.uniform(0.01, 0.1), 6),
+                    "status": "active",
+                    "started_at": started,
+                    "created_at": started,
+                })
+                tokens_col.update_one({"token_id": t["token_id"]}, {"$inc": {"available_quantity": -stake_qty}})
+
+        # Seed retirement certificates
+        for uid in demo_users[:2]:
+            retired_txns = list(transactions_col.find({"buyer_id": uid, "type": "retire"}, {"_id": 0}).limit(1))
+            if retired_txns:
+                tx = retired_txns[0]
+                impact = get_impact_equivalents(tx["quantity"])
+                certificates_col.insert_one({
+                    "cert_id": str(uuid.uuid4()),
+                    "user_id": uid,
+                    "tx_id": tx["tx_id"],
+                    "quantity": tx["quantity"],
+                    "impact": impact,
+                    "reason": "Climate action commitment",
+                    "blockchain_hash": generate_blockchain_hash(),
+                    "serial_number": f"CC-{random.randint(10000, 99999)}-{random.randint(1000, 9999)}",
+                    "created_at": tx["created_at"],
+                })
+
+        # Seed badges for demo users
+        for uid in demo_users:
+            for badge_def in BADGE_DEFINITIONS:
+                try:
+                    if badge_def["condition"](uid):
+                        badges_col.insert_one({
+                            "user_id": uid,
+                            "badge_id": badge_def["id"],
+                            "name": badge_def["name"],
+                            "desc": badge_def["desc"],
+                            "icon": badge_def["icon"],
+                            "earned_at": (now - timedelta(days=random.randint(1, 30))).isoformat(),
+                        })
+                except Exception:
+                    pass
 
 # ============ HEALTH ============
 
@@ -546,7 +685,23 @@ def retire_token(token_id: str, req: RetireRequest, user=Depends(get_current_use
         "status": "completed",
         "created_at": datetime.now(timezone.utc).isoformat()
     })
-    return {"message": "Credits retired successfully", "blockchain_hash": blockchain_hash, "quantity_retired": req.quantity}
+    # Generate retirement certificate
+    impact = get_impact_equivalents(req.quantity)
+    cert_id = str(uuid.uuid4())
+    serial = f"CC-{random.randint(10000, 99999)}-{random.randint(1000, 9999)}"
+    certificates_col.insert_one({
+        "cert_id": cert_id,
+        "user_id": user["user_id"],
+        "tx_id": transactions_col.find_one({"blockchain_hash": blockchain_hash}, {"_id": 0, "tx_id": 1})["tx_id"] if transactions_col.find_one({"blockchain_hash": blockchain_hash}) else "",
+        "quantity": req.quantity,
+        "impact": impact,
+        "reason": req.reason or "Carbon offset commitment",
+        "blockchain_hash": blockchain_hash,
+        "serial_number": serial,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+
+    return {"message": "Credits retired successfully", "blockchain_hash": blockchain_hash, "quantity_retired": req.quantity, "certificate_id": cert_id, "serial_number": serial}
 
 # ============ MARKETPLACE ROUTES ============
 
@@ -1140,3 +1295,278 @@ def get_collections():
                 "floor_price": floor_listing["price_per_unit"] if floor_listing else None,
             })
     return {"collections": result}
+
+
+# ============ GREEN SCORE & REPUTATION ============
+
+@app.get("/api/green-score/me")
+def get_my_green_score(user=Depends(get_current_user)):
+    score, breakdown = calculate_green_score(user["user_id"])
+    total_retired = user.get("total_retired", 0)
+    impact = get_impact_equivalents(total_retired)
+
+    if score >= 800:
+        tier = "Legendary"
+    elif score >= 500:
+        tier = "Champion"
+    elif score >= 300:
+        tier = "Guardian"
+    elif score >= 100:
+        tier = "Advocate"
+    else:
+        tier = "Seedling"
+
+    return {
+        "score": score,
+        "tier": tier,
+        "breakdown": breakdown,
+        "impact": impact,
+        "total_retired": total_retired,
+    }
+
+@app.get("/api/green-score/{user_id}")
+def get_green_score(user_id: str):
+    score, breakdown = calculate_green_score(user_id)
+    u = users_col.find_one({"user_id": user_id}, {"_id": 0})
+    if not u:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    total_retired = u.get("total_retired", 0)
+    impact = get_impact_equivalents(total_retired)
+
+    if score >= 800:
+        tier = "Legendary"
+    elif score >= 500:
+        tier = "Champion"
+    elif score >= 300:
+        tier = "Guardian"
+    elif score >= 100:
+        tier = "Advocate"
+    else:
+        tier = "Seedling"
+
+    return {
+        "score": score,
+        "tier": tier,
+        "breakdown": breakdown,
+        "impact": impact,
+        "total_retired": total_retired,
+    }
+
+# ============ CARBON FOOTPRINT CALCULATOR ============
+
+@app.post("/api/calculator/footprint")
+def calculate_footprint(req: FootprintRequest):
+    electricity_co2 = req.electricity_kwh * 0.000417 * 12  # tonnes/year (US avg)
+    car_co2 = req.car_miles * 0.000404 * 52                # tonnes/year
+    flight_co2 = req.flights_hours * 0.255                   # tonnes/year
+    food_co2 = req.meat_meals_per_week * 0.0027 * 52        # tonnes/year
+    base_co2 = 2.0 * req.household_size                     # base household
+
+    total = electricity_co2 + car_co2 + flight_co2 + food_co2 + base_co2
+    total = round(total, 2)
+
+    market_price = get_market_price()
+    offset_cost = round(total * market_price, 2)
+    impact = get_impact_equivalents(total)
+
+    return {
+        "total_footprint_tonnes": total,
+        "breakdown": {
+            "electricity": round(electricity_co2, 2),
+            "transport": round(car_co2, 2),
+            "flights": round(flight_co2, 2),
+            "food": round(food_co2, 2),
+            "household": round(base_co2, 2),
+        },
+        "offset_credits_needed": total,
+        "offset_cost": offset_cost,
+        "market_price": market_price,
+        "impact_if_offset": impact,
+        "comparison": {
+            "world_avg": 4.7,
+            "us_avg": 15.5,
+            "eu_avg": 6.8,
+            "your_footprint": total,
+        },
+    }
+
+# ============ ACHIEVEMENT BADGES ============
+
+@app.get("/api/badges/me")
+def get_my_badges(user=Depends(get_current_user)):
+    earned = list(badges_col.find({"user_id": user["user_id"]}, {"_id": 0}))
+    earned_ids = {b["badge_id"] for b in earned}
+
+    # Check for new badges
+    newly_earned = []
+    for badge_def in BADGE_DEFINITIONS:
+        if badge_def["id"] not in earned_ids:
+            try:
+                if badge_def["condition"](user["user_id"]):
+                    new_badge = {
+                        "user_id": user["user_id"],
+                        "badge_id": badge_def["id"],
+                        "name": badge_def["name"],
+                        "desc": badge_def["desc"],
+                        "icon": badge_def["icon"],
+                        "earned_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                    badges_col.insert_one(new_badge)
+                    del new_badge["_id"]
+                    earned.append(new_badge)
+                    newly_earned.append(badge_def["name"])
+            except Exception:
+                pass
+
+    all_badges = []
+    for badge_def in BADGE_DEFINITIONS:
+        is_earned = badge_def["id"] in earned_ids or badge_def["id"] in [b["badge_id"] for b in earned]
+        earned_data = next((b for b in earned if b.get("badge_id") == badge_def["id"]), None)
+        all_badges.append({
+            "badge_id": badge_def["id"],
+            "name": badge_def["name"],
+            "desc": badge_def["desc"],
+            "icon": badge_def["icon"],
+            "earned": is_earned,
+            "earned_at": earned_data.get("earned_at") if earned_data else None,
+        })
+
+    return {"badges": all_badges, "total_earned": sum(1 for b in all_badges if b["earned"]), "newly_earned": newly_earned}
+
+@app.get("/api/badges/{user_id}")
+def get_user_badges(user_id: str):
+    earned = list(badges_col.find({"user_id": user_id}, {"_id": 0}))
+    earned_ids = {b["badge_id"] for b in earned}
+    all_badges = []
+    for badge_def in BADGE_DEFINITIONS:
+        is_earned = badge_def["id"] in earned_ids
+        earned_data = next((b for b in earned if b.get("badge_id") == badge_def["id"]), None)
+        all_badges.append({
+            "badge_id": badge_def["id"],
+            "name": badge_def["name"],
+            "desc": badge_def["desc"],
+            "icon": badge_def["icon"],
+            "earned": is_earned,
+            "earned_at": earned_data.get("earned_at") if earned_data else None,
+        })
+    return {"badges": all_badges, "total_earned": sum(1 for b in all_badges if b["earned"])}
+
+# ============ STAKING / GREEN REWARDS ============
+
+@app.post("/api/staking/stake")
+def stake_credits(req: StakeRequest, user=Depends(get_current_user)):
+    token = tokens_col.find_one({"token_id": req.token_id, "owner_id": user["user_id"]}, {"_id": 0})
+    if not token:
+        raise HTTPException(status_code=404, detail="Token not found")
+    if token["available_quantity"] < req.quantity:
+        raise HTTPException(status_code=400, detail="Insufficient available quantity")
+
+    stake_id = str(uuid.uuid4())
+    now_ts = datetime.now(timezone.utc).isoformat()
+    stakes_col.insert_one({
+        "stake_id": stake_id,
+        "user_id": user["user_id"],
+        "token_id": req.token_id,
+        "quantity": req.quantity,
+        "apy": 5.0,
+        "rewards_earned": 0,
+        "status": "active",
+        "started_at": now_ts,
+        "created_at": now_ts,
+    })
+    tokens_col.update_one({"token_id": req.token_id}, {"$inc": {"available_quantity": -req.quantity}})
+
+    return {"stake_id": stake_id, "message": "Credits staked successfully", "apy": 5.0}
+
+@app.post("/api/staking/unstake")
+def unstake_credits(req: UnstakeRequest, user=Depends(get_current_user)):
+    stake = stakes_col.find_one({"stake_id": req.stake_id, "user_id": user["user_id"], "status": "active"}, {"_id": 0})
+    if not stake:
+        raise HTTPException(status_code=404, detail="Active stake not found")
+
+    # Calculate rewards
+    try:
+        started = datetime.fromisoformat(stake["started_at"].replace("Z", "+00:00"))
+    except Exception:
+        started = datetime.now(timezone.utc) - timedelta(days=1)
+    days_staked = max(1, (datetime.now(timezone.utc) - started).days)
+    reward = round(stake["quantity"] * (stake["apy"] / 100) * (days_staked / 365), 6)
+
+    stakes_col.update_one(
+        {"stake_id": req.stake_id},
+        {"$set": {"status": "completed", "rewards_earned": reward, "completed_at": datetime.now(timezone.utc).isoformat()}}
+    )
+
+    tokens_col.update_one(
+        {"token_id": stake["token_id"]},
+        {"$inc": {"available_quantity": stake["quantity"] + reward, "quantity": reward}}
+    )
+    users_col.update_one({"user_id": user["user_id"]}, {"$inc": {"total_credits": reward}})
+
+    return {"message": "Unstaked successfully", "quantity_returned": stake["quantity"], "rewards_earned": reward, "days_staked": days_staked}
+
+@app.get("/api/staking/me")
+def get_my_stakes(user=Depends(get_current_user)):
+    stakes = list(stakes_col.find({"user_id": user["user_id"]}, {"_id": 0}).sort("created_at", -1))
+    for s in stakes:
+        token = tokens_col.find_one({"token_id": s["token_id"]}, {"_id": 0})
+        proof = proofs_col.find_one({"proof_id": token.get("proof_id")}, {"_id": 0, "title": 1}) if token else None
+        s["token_title"] = proof["title"] if proof else "Carbon Credit"
+        # Calculate current rewards for active stakes
+        if s["status"] == "active":
+            try:
+                started = datetime.fromisoformat(s["started_at"].replace("Z", "+00:00"))
+            except Exception:
+                started = datetime.now(timezone.utc) - timedelta(days=1)
+            days = max(1, (datetime.now(timezone.utc) - started).days)
+            s["current_reward"] = round(s["quantity"] * (s["apy"] / 100) * (days / 365), 6)
+            s["days_staked"] = days
+    total_staked = sum(s["quantity"] for s in stakes if s["status"] == "active")
+    total_rewards = sum(s.get("current_reward", s.get("rewards_earned", 0)) for s in stakes)
+    return {"stakes": stakes, "total_staked": total_staked, "total_rewards": round(total_rewards, 6)}
+
+# ============ RETIREMENT CERTIFICATES ============
+
+@app.get("/api/certificates/me")
+def get_my_certificates(user=Depends(get_current_user)):
+    certs = list(certificates_col.find({"user_id": user["user_id"]}, {"_id": 0}).sort("created_at", -1))
+    return {"certificates": certs}
+
+@app.get("/api/certificates/{cert_id}")
+def get_certificate(cert_id: str):
+    cert = certificates_col.find_one({"cert_id": cert_id}, {"_id": 0})
+    if not cert:
+        raise HTTPException(status_code=404, detail="Certificate not found")
+    owner = users_col.find_one({"user_id": cert["user_id"]}, {"_id": 0, "name": 1, "wallet_address": 1})
+    cert["owner_name"] = owner["name"] if owner else "Unknown"
+    cert["owner_wallet"] = owner.get("wallet_address", "") if owner else ""
+    return cert
+
+# ============ IMPACT DASHBOARD (Platform-wide) ============
+
+@app.get("/api/impact")
+def get_platform_impact():
+    pipeline_retired = [{"$group": {"_id": None, "total": {"$sum": "$retired_quantity"}}}]
+    retired_result = list(tokens_col.aggregate(pipeline_retired))
+    total_retired = retired_result[0]["total"] if retired_result else 0
+
+    pipeline_minted = [{"$group": {"_id": None, "total": {"$sum": "$quantity"}}}]
+    minted_result = list(tokens_col.aggregate(pipeline_minted))
+    total_minted = minted_result[0]["total"] if minted_result else 0
+
+    total_users = users_col.count_documents({"role": "user"})
+    total_proofs = proofs_col.count_documents({"status": "approved"})
+    total_staked = sum(s.get("quantity", 0) for s in stakes_col.find({"status": "active"}, {"_id": 0}))
+
+    impact = get_impact_equivalents(total_retired)
+
+    return {
+        "total_retired": round(total_retired, 4),
+        "total_minted": round(total_minted, 4),
+        "total_users": total_users,
+        "total_proofs": total_proofs,
+        "total_staked": round(total_staked, 4),
+        "impact": impact,
+        "market_price": get_market_price(),
+    }

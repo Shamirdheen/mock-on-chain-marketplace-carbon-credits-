@@ -294,6 +294,154 @@ class CarbonChainAPITester:
         
         return success
 
+    def test_innovative_features(self):
+        """Test iteration 3 innovative features (Green Score, Calculator, Staking, etc.)"""
+        print("\n🌟 Testing Innovative Features (Green Score, Calculator, Staking, etc.)...")
+        
+        all_passed = True
+        
+        # Test Green Score endpoints
+        success, score_data, _ = self.run_test(
+            "Get My Green Score",
+            "GET",
+            "/api/green-score/me",
+            200,
+            None,
+            self.user_token
+        )
+        if not success:
+            all_passed = False
+        elif score_data:
+            print(f"   Green Score: {score_data.get('score', 0)} | Tier: {score_data.get('tier', 'Unknown')}")
+        
+        # Test Carbon Footprint Calculator
+        calc_data = {
+            "electricity_kwh": 900,
+            "car_miles": 200,
+            "flights_hours": 10,
+            "meat_meals_per_week": 5,
+            "household_size": 2
+        }
+        success, calc_result, _ = self.run_test(
+            "Carbon Footprint Calculator",
+            "POST",
+            "/api/calculator/footprint",
+            200,
+            calc_data
+        )
+        if not success:
+            all_passed = False
+        elif calc_result:
+            print(f"   Footprint calculated: {calc_result.get('total_footprint_tonnes', 0)} tonnes CO2/year")
+            print(f"   Offset cost: ${calc_result.get('offset_cost', 0)}")
+        
+        # Test Achievement Badges
+        success, badges_data, _ = self.run_test(
+            "Get My Badges",
+            "GET",
+            "/api/badges/me", 
+            200,
+            None,
+            self.user_token
+        )
+        if not success:
+            all_passed = False
+        elif badges_data:
+            earned_count = badges_data.get('total_earned', 0)
+            total_badges = len(badges_data.get('badges', []))
+            print(f"   Badges earned: {earned_count}/{total_badges}")
+        
+        # Test Staking endpoints
+        success, staking_data, _ = self.run_test(
+            "Get My Staking Info", 
+            "GET",
+            "/api/staking/me",
+            200,
+            None,
+            self.user_token
+        )
+        if not success:
+            all_passed = False
+        elif staking_data:
+            total_staked = staking_data.get('total_staked', 0)
+            total_rewards = staking_data.get('total_rewards', 0)
+            print(f"   Total staked: {total_staked:.4f} | Rewards: {total_rewards:.6f}")
+        
+        # Test staking a small amount if user has tokens
+        success, tokens_data, _ = self.run_test(
+            "Get Tokens for Staking",
+            "GET", 
+            "/api/tokens",
+            200,
+            None,
+            self.user_token
+        )
+        if success and tokens_data.get('tokens'):
+            for token in tokens_data['tokens']:
+                if token.get('available_quantity', 0) > 0.1:
+                    stake_data = {
+                        "token_id": token['token_id'],
+                        "quantity": 0.05
+                    }
+                    success, stake_result, _ = self.run_test(
+                        "Stake Credits",
+                        "POST",
+                        "/api/staking/stake",
+                        200,
+                        stake_data,
+                        self.user_token
+                    )
+                    if success and stake_result:
+                        print(f"   Staked 0.05 credits successfully, APY: {stake_result.get('apy', 5)}%")
+                        # Now test unstaking
+                        if 'stake_id' in stake_result:
+                            unstake_data = {"stake_id": stake_result['stake_id']}
+                            success, unstake_result, _ = self.run_test(
+                                "Unstake Credits", 
+                                "POST",
+                                "/api/staking/unstake",
+                                200,
+                                unstake_data,
+                                self.user_token
+                            )
+                            if success and unstake_result:
+                                print(f"   Unstaked successfully, earned {unstake_result.get('rewards_earned', 0):.6f} rewards")
+                    break
+        
+        # Test Certificates
+        success, certs_data, _ = self.run_test(
+            "Get My Certificates",
+            "GET",
+            "/api/certificates/me",
+            200,
+            None,
+            self.user_token  
+        )
+        if not success:
+            all_passed = False
+        elif certs_data:
+            cert_count = len(certs_data.get('certificates', []))
+            print(f"   User has {cert_count} retirement certificates")
+        
+        # Test Platform Impact Dashboard
+        success, impact_data, _ = self.run_test(
+            "Platform Impact Dashboard",
+            "GET",
+            "/api/impact",
+            200
+        )
+        if not success:
+            all_passed = False
+        elif impact_data:
+            total_retired = impact_data.get('total_retired', 0)
+            total_users = impact_data.get('total_users', 0)
+            print(f"   Platform impact: {total_retired} tonnes retired by {total_users} users")
+            if impact_data.get('impact'):
+                trees = impact_data['impact'].get('trees_planted', 0)
+                print(f"   Equivalent to {trees} trees planted")
+        
+        return all_passed
+
     def test_opensea_style_endpoints(self):
         """Test new OpenSea-style marketplace endpoints"""
         print("\n🖼️ Testing OpenSea-style Endpoints...")
@@ -503,8 +651,11 @@ def main():
     # 8. Wallet connection
     tests_passed.append(tester.test_wallet_connection())
     
-    # 9. OpenSea-style endpoints (NEW)
+    # 9. OpenSea-style endpoints (Iteration 2)
     tests_passed.append(tester.test_opensea_style_endpoints())
+    
+    # 10. Innovative features (Iteration 3 - NEW)
+    tests_passed.append(tester.test_innovative_features())
     
     # Print summary
     print("\n" + "=" * 50)

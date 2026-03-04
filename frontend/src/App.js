@@ -14,6 +14,11 @@ import Explore from './components/Explore';
 import TokenDetail from './components/TokenDetail';
 import Activity from './components/Activity';
 import UserProfile from './components/UserProfile';
+import GreenScore from './components/GreenScore';
+import FootprintCalc from './components/FootprintCalc';
+import Staking from './components/Staking';
+import Certificates from './components/Certificates';
+import ImpactDashboard from './components/ImpactDashboard';
 import './App.css';
 
 const API = process.env.REACT_APP_BACKEND_URL;
@@ -44,18 +49,29 @@ function NavBar() {
   const { user, logout, walletAddress, connectWallet } = useAuth();
   const location = useLocation();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
 
-  const navItems = user ? [
+  const mainNav = user ? [
     { path: '/explore', label: 'Explore' },
     { path: '/marketplace', label: 'Marketplace' },
-    { path: '/activity', label: 'Activity' },
-    { path: '/dashboard', label: 'Dashboard' },
+    { path: '/green-score', label: 'Green Score' },
+    { path: '/staking', label: 'Staking' },
+    { path: '/impact', label: 'Impact' },
+    { path: '/dashboard', label: 'Portfolio' },
+  ] : [];
+
+  const moreNav = user ? [
+    { path: '/activity', label: 'Activity Feed' },
+    { path: '/calculator', label: 'Footprint Calculator' },
+    { path: '/certificates', label: 'My Certificates' },
     { path: '/upload', label: 'Upload Proof' },
     { path: '/tokens', label: 'My Tokens' },
     { path: '/leaderboard', label: 'Leaderboard' },
-    { path: '/trends', label: 'Trends' },
-    ...(user.role === 'admin' ? [{ path: '/admin', label: 'Admin' }] : []),
+    { path: '/trends', label: 'Market Trends' },
+    ...(user.role === 'admin' ? [{ path: '/admin', label: 'Admin Panel' }] : []),
   ] : [];
+
+  const allNav = [...mainNav, ...moreNav];
 
   if (location.pathname === '/' || location.pathname === '/auth') return null;
 
@@ -63,11 +79,11 @@ function NavBar() {
     <nav className="fixed top-0 left-0 right-0 z-50 glass-card border-b border-white/5" data-testid="main-nav">
       <div className="max-w-7xl mx-auto px-4 sm:px-6">
         <div className="flex items-center justify-between h-16">
-          <Link to="/dashboard" className="font-heading text-xl font-bold text-primary glow-text" data-testid="nav-logo">
+          <Link to="/explore" className="font-heading text-xl font-bold text-primary glow-text" data-testid="nav-logo">
             CarbonChain
           </Link>
           <div className="hidden lg:flex items-center gap-1">
-            {navItems.map(item => (
+            {mainNav.map(item => (
               <Link
                 key={item.path}
                 to={item.path}
@@ -81,6 +97,39 @@ function NavBar() {
                 {item.label}
               </Link>
             ))}
+            {/* More dropdown */}
+            <div className="relative">
+              <button
+                onClick={() => setMoreOpen(!moreOpen)}
+                onBlur={() => setTimeout(() => setMoreOpen(false), 200)}
+                className={`px-3 py-2 text-sm font-semibold tracking-wide transition-colors rounded-md flex items-center gap-1 ${
+                  moreNav.some(n => location.pathname === n.path) ? 'text-primary bg-primary/10' : 'text-txt-secondary hover:text-white'
+                }`}
+                data-testid="nav-more-btn"
+              >
+                More
+                <svg className={`w-3 h-3 transition-transform ${moreOpen ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                </svg>
+              </button>
+              {moreOpen && (
+                <div className="absolute top-full right-0 mt-1 w-56 glass-card rounded-xl border border-white/10 py-2 shadow-xl" data-testid="more-dropdown">
+                  {moreNav.map(item => (
+                    <Link
+                      key={item.path}
+                      to={item.path}
+                      onClick={() => setMoreOpen(false)}
+                      className={`block px-4 py-2 text-sm transition-colors ${
+                        location.pathname === item.path ? 'text-primary bg-primary/5' : 'text-txt-secondary hover:text-white hover:bg-white/5'
+                      }`}
+                      data-testid={`nav-more-${item.label.toLowerCase().replace(/\s/g, '-')}`}
+                    >
+                      {item.label}
+                    </Link>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
           <div className="hidden lg:flex items-center gap-3">
             {walletAddress ? (
@@ -117,8 +166,8 @@ function NavBar() {
         </div>
       </div>
       {mobileOpen && (
-        <div className="lg:hidden bg-bg-surface border-t border-white/5 px-4 py-3 space-y-1">
-          {navItems.map(item => (
+        <div className="lg:hidden bg-bg-surface border-t border-white/5 px-4 py-3 space-y-1 max-h-[70vh] overflow-y-auto">
+          {allNav.map(item => (
             <Link
               key={item.path}
               to={item.path}
@@ -209,6 +258,11 @@ export default function App() {
             <Route path="/token/:tokenId" element={<ProtectedRoute><TokenDetail /></ProtectedRoute>} />
             <Route path="/activity" element={<ProtectedRoute><Activity /></ProtectedRoute>} />
             <Route path="/profile/:userId" element={<ProtectedRoute><UserProfile /></ProtectedRoute>} />
+            <Route path="/green-score" element={<ProtectedRoute><GreenScore /></ProtectedRoute>} />
+            <Route path="/calculator" element={<ProtectedRoute><FootprintCalc /></ProtectedRoute>} />
+            <Route path="/staking" element={<ProtectedRoute><Staking /></ProtectedRoute>} />
+            <Route path="/certificates" element={<ProtectedRoute><Certificates /></ProtectedRoute>} />
+            <Route path="/impact" element={<ProtectedRoute><ImpactDashboard /></ProtectedRoute>} />
             <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
             <Route path="/marketplace" element={<ProtectedRoute><Marketplace /></ProtectedRoute>} />
             <Route path="/upload" element={<ProtectedRoute><UploadProof /></ProtectedRoute>} />
