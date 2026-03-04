@@ -1,67 +1,79 @@
-# CarbonChain - Tokenized Carbon Credits Marketplace PRD
+# CarbonChain - Tokenized Carbon Credits NFT Marketplace PRD
 
 ## Original Problem Statement
-Build a tokenized carbon credits on-chain marketplace with smart contracts. Users can upload their carbon proof and get certified tokens or already if they have carbon certificate they will upload as it is with the proper market price. For example if I plant some trees I will get tokenized credits with valid verification with valid market price, no cheating will be done here.
+Build a tokenized carbon credits on-chain marketplace with smart contracts, like OpenSea NFT marketplace. Users can upload carbon proof and get certified tokens. Features: OpenSea-style explore/browse, token detail pages, make offer, activity feed, favorites, trading, retirement, dashboard, leaderboard, admin panel.
 
 ## Architecture
 - **Frontend**: React + Tailwind CSS + Framer Motion + Recharts + ethers.js
 - **Backend**: FastAPI (Python) + MongoDB + JWT Auth
-- **Blockchain**: Ethereum Sepolia testnet (MetaMask wallet integration, simulated on-chain transactions)
+- **Blockchain**: Ethereum Sepolia testnet (MetaMask wallet, simulated on-chain)
 - **Styling**: Dark "Bioluminescent Ledger" theme (Unbounded + Rajdhani fonts)
 
 ## User Personas
-1. **Carbon Producer** - Plants trees, installs solar, does environmental projects → uploads proofs → gets tokens
-2. **Carbon Buyer** - Businesses/individuals buying credits for offsetting → browses marketplace → buys tokens
-3. **Admin** - Reviews proofs, approves/rejects, monitors platform health
-4. **Eco Investor** - Buys low, sells high on the carbon credit marketplace
+1. **Carbon Producer** - Uploads proofs, earns tokenized credits
+2. **Carbon Buyer** - Browses marketplace, buys carbon NFTs
+3. **Eco Investor** - Trades credits for profit
+4. **Admin** - Verifies proofs, monitors platform
 
 ## Core Requirements
-- [x] JWT Authentication (register/login)
-- [x] Carbon proof upload with AI-powered scoring
-- [x] Admin verification (approve/reject) + token minting
-- [x] Marketplace (buy/sell carbon credits)
-- [x] Token retirement (burning for carbon offset claims)
+- [x] JWT Authentication
+- [x] Carbon proof upload with AI scoring
+- [x] Admin verification + token minting
+- [x] OpenSea-style Explore/Browse page with collections, search, filters, sort
+- [x] Individual Token Detail pages (NFT-style)
+- [x] Make Offer system
+- [x] Favorites/Watchlist
+- [x] Activity Feed (live events)
+- [x] User Profile pages with collection display
+- [x] Marketplace buy/sell
+- [x] Token retirement (burning)
 - [x] Dashboard with portfolio stats
-- [x] Market trends with price/volume charts
-- [x] Leaderboard for top contributors
+- [x] Market Trends with charts
+- [x] Leaderboard
 - [x] MetaMask wallet connection
-- [x] Blockchain transaction hash generation
+- [x] Collection grouping (Verdant Canopy, Solar Harvest, Ancient Forests, Gold Standard)
+- [x] Rarity system (common, uncommon, rare, legendary)
 
 ## What's Been Implemented (Jan 2026)
-- Full backend API with 15+ endpoints
-- 9 frontend pages (Landing, Auth, Dashboard, Marketplace, Upload Proof, My Tokens, Leaderboard, Market Trends, Admin Panel)
-- Seed data with 4 demo users, proofs, tokens, listings, 90 days of market data, 20 transactions
-- Testing: 100% backend (21/21), 100% frontend, 100% integration
+### Iteration 1 - MVP
+- Backend API (15+ endpoints), 9 pages, seed data, auth, marketplace, admin
+
+### Iteration 2 - OpenSea-style Upgrade
+- Explore page with NFT grid, collection filters, search, sort, rarity filter
+- Token Detail page with image, properties, buy now, make offer, blockchain details, offers/activity tabs
+- Activity feed with live marketplace events and type filters
+- User Profile pages showing collection
+- Favorites/Watchlist toggle
+- Make Offer system with accept/reject
+- Collections API with floor price
+- NFT metadata: images, collections, rarity, views, favorites_count
+
+### Testing
+- Iteration 1: 100% backend (21/21), 100% frontend
+- Iteration 2: 100% backend (33/33), 95% frontend, 100% integration
 
 ## Demo Accounts
 - Admin: admin@carbonchain.io / admin123
 - User: alice@example.com / password123
+- User: bob@example.com / password123
 
 ## Prioritized Backlog
-### P0 (Critical)
-- All core features implemented ✅
-
 ### P1 (High)
-- Real Sepolia smart contract deployment (requires funded wallet)
-- File upload for carbon proofs (currently URL-based)
-- User profile page with edit capabilities
+- Real Sepolia smart contract deployment
+- File upload for proofs (currently URL-based)
+- Offer accept/reject UI in My Tokens page
+- Price history chart per token
 
 ### P2 (Medium)
-- Email notifications for proof status changes
-- Advanced search/filter on marketplace
-- Transaction history export (CSV)
-- Multi-currency support for pricing
+- Email notifications
+- Advanced analytics dashboard
+- Transaction history CSV export
+- Auction-style listings
+- Bundle/batch listing
 
 ### P3 (Future)
-- Real AI model for carbon proof analysis (currently rule-based scoring)
-- Mobile app (React Native)
-- DAO governance for platform decisions
-- Carbon credit futures trading
-- API for third-party integrations
-
-## Next Tasks
-1. Deploy actual ERC-20 smart contract to Sepolia testnet
-2. Add real file upload support for carbon proof evidence
-3. Implement email notifications (SendGrid/Resend)
-4. Add search/filter functionality to marketplace
-5. User profile page with settings
+- Real AI for carbon proof analysis
+- Mobile app
+- DAO governance
+- Carbon credit futures
+- Cross-chain support
