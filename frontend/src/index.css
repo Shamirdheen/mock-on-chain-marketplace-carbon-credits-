@@ -1,0 +1,127 @@
+@import url('https://fonts.googleapis.com/css2?family=Unbounded:wght@300;400;600;700&family=Rajdhani:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+body {
+  font-family: 'Rajdhani', sans-serif;
+  background: #050B0A;
+  color: #F0FDF4;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: rgba(34, 197, 94, 0.3);
+  color: #F0FDF4;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #0C1614;
+}
+::-webkit-scrollbar-thumb {
+  background: #22C55E33;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #22C55E66;
+}
+
+.noise-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 9999;
+  opacity: 0.03;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noise'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noise)'/%3E%3C/svg%3E");
+}
+
+.glass-card {
+  background: rgba(0, 0, 0, 0.4);
+  backdrop-filter: blur(24px);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  transition: all 0.5s ease;
+}
+.glass-card:hover {
+  border-color: rgba(34, 197, 94, 0.3);
+}
+
+.glow-text {
+  text-shadow: 0 0 20px rgba(34, 197, 94, 0.5);
+}
+
+.glow-border {
+  box-shadow: 0 0 15px rgba(34, 197, 94, 0.15);
+}
+
+.btn-primary {
+  background: #22C55E;
+  color: #000;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  transition: all 0.3s ease;
+  box-shadow: 0 0 15px rgba(34, 197, 94, 0.4);
+}
+.btn-primary:hover {
+  background: #4ADE80;
+  box-shadow: 0 0 25px rgba(34, 197, 94, 0.6);
+}
+
+.btn-secondary {
+  background: transparent;
+  border: 1px solid rgba(34, 197, 94, 0.4);
+  color: #22C55E;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  transition: all 0.3s ease;
+}
+.btn-secondary:hover {
+  background: rgba(34, 197, 94, 0.1);
+}
+
+.input-field {
+  background: rgba(255, 255, 255, 0.05);
+  border: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 4px 4px 0 0;
+  padding: 12px 16px;
+  color: #F0FDF4;
+  transition: all 0.3s ease;
+  width: 100%;
+  font-family: 'Rajdhani', sans-serif;
+  font-size: 1rem;
+}
+.input-field:focus {
+  outline: none;
+  border-bottom-color: #22C55E;
+}
+.input-field::placeholder {
+  color: #475569;
+}
+
+@keyframes fadeInUp {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.animate-fade-in {
+  animation: fadeInUp 0.5s ease forwards;
+}
+
+@keyframes pulse-glow {
+  0%, 100% { box-shadow: 0 0 10px rgba(34, 197, 94, 0.2); }
+  50% { box-shadow: 0 0 25px rgba(34, 197, 94, 0.5); }
+}
+.pulse-glow {
+  animation: pulse-glow 2s ease-in-out infinite;
+}
