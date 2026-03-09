@@ -1,4 +1,25 @@
 -e 
-# Environment files
+# Environment files – ignore actual env files but allow the example template
 *.env
-*.env.*
+!.env.example
+*.env.local
+*.env.development
+*.env.production
+*.env.test
+
+# Node / Hardhat build artifacts
+node_modules/
+artifacts/
+cache/
+typechain-types/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,51 +1,153 @@
 // SPDX-License-Identifier: MIT
-
-pragma solidity ^0.8.0;
+pragma solidity ^0.8.20;
 
 import "@openzeppelin/contracts/token/ERC721/ERC721.sol";
-import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/token/ERC721/extensions/ERC721URIStorage.sol";
+import "@openzeppelin/contracts/access/AccessControl.sol";
 import "@openzeppelin/contracts/utils/Counters.sol";
 
 /**
  * @title CarbonCreditToken
- * @dev Extends ERC721 Non-Fungible Token Standard basic implementation
+ * @dev ERC721 token representing verified carbon credits.
+ *      Fixes the recursive _setTokenURI bug from the original contract.
+ *      Uses ERC721URIStorage for per-token metadata.
+ *      Uses AccessControl for role-based minting (marketplace + proof verifier can mint).
  */
-contract CarbonCreditToken is ERC721, Ownable {
+contract CarbonCreditToken is ERC721, ERC721URIStorage, AccessControl {
     using Counters for Counters.Counter;
 
-    // Counter for token IDs
+    bytes32 public constant MINTER_ROLE = keccak256("MINTER_ROLE");
+
     Counters.Counter private _tokenIdCounter;
 
-    // Event emitted when a new carbon credit token is created
-    event CarbonCreditCreated(uint256 indexed tokenId, string tokenURI);
+    // On-chain metadata for each carbon credit token
+    struct CarbonCreditMetadata {
+        string proofId;       // Off-chain proof reference
+        uint256 quantity;     // Tonnes of CO2 equivalent
+        string proofType;     // e.g. "tree_planting", "solar_energy"
+        string location;      // Geographic location of the project
+        bool retired;         // Whether this token has been retired
+        address minter;       // Who minted (marketplace or verifier contract)
+    }
 
-    constructor() ERC721("CarbonCreditToken", "CCT") {}
+    mapping(uint256 => CarbonCreditMetadata) public tokenMetadata;
+
+    // Events
+    event CarbonCreditMinted(
+        uint256 indexed tokenId,
+        address indexed owner,
+        string proofId,
+        uint256 quantity,
+        string proofType,
+        string location
+    );
+    event CarbonCreditRetired(uint256 indexed tokenId, address indexed owner);
+    event MinterAdded(address indexed minter);
+    event MinterRemoved(address indexed minter);
+
+    constructor() ERC721("CarbonCreditToken", "CCT") {
+        _grantRole(DEFAULT_ADMIN_ROLE, msg.sender);
+        _grantRole(MINTER_ROLE, msg.sender);
+    }
 
     /**
-     * @dev Mint a new carbon credit token
-     * @param tokenURI The URI for the metadata of the token
+     * @dev Mint a new carbon credit token. Only MINTER_ROLE can call.
+     * @param to        Recipient of the new token
+     * @param uri       IPFS / metadata URI
+     * @param proofId   Off-chain proof identifier
+     * @param quantity  Tonnes CO2-equivalent represented
+     * @param proofType Category of carbon project
+     * @param location  Geographic location
      */
-    function mint(string memory tokenURI) public onlyOwner {
+    function mint(
+        address to,
+        string memory uri,
+        string memory proofId,
+        uint256 quantity,
+        string memory proofType,
+        string memory location
+    ) external onlyRole(MINTER_ROLE) returns (uint256) {
+        require(to != address(0), "Cannot mint to zero address");
+        require(quantity > 0, "Quantity must be greater than zero");
+
         uint256 tokenId = _tokenIdCounter.current();
-        _mint(msg.sender, tokenId);
-        _setTokenURI(tokenId, tokenURI);
         _tokenIdCounter.increment();
-        emit CarbonCreditCreated(tokenId, tokenURI);
+
+        _safeMint(to, tokenId);
+        _setTokenURI(tokenId, uri);
+
+        tokenMetadata[tokenId] = CarbonCreditMetadata({
+            proofId: proofId,
+            quantity: quantity,
+            proofType: proofType,
+            location: location,
+            retired: false,
+            minter: msg.sender
+        });
+
+        emit CarbonCreditMinted(tokenId, to, proofId, quantity, proofType, location);
+        return tokenId;
     }
 
     /**
-     * @dev Set the token URI for a specific token
-     * @param tokenId The ID of the token
-     * @param tokenURI The URI for the metadata
+     * @dev Retire a carbon credit token (marks it as permanently used).
+     *      Only the token owner may retire. Retirement is irreversible.
+     * @param tokenId ID of the token to retire
      */
-    function _setTokenURI(uint256 tokenId, string memory tokenURI) internal {
-        _setTokenURI(tokenId, tokenURI);
+    function retire(uint256 tokenId) external {
+        require(ownerOf(tokenId) == msg.sender, "Only token owner can retire");
+        require(!tokenMetadata[tokenId].retired, "Token already retired");
+        tokenMetadata[tokenId].retired = true;
+        emit CarbonCreditRetired(tokenId, msg.sender);
     }
 
     /**
-     * @dev Override base function to return the base URI for the token metadata
+     * @dev Returns true if a token has been retired.
      */
-    function _baseURI() internal view virtual override returns (string memory) {
-        return "/api/token/";
+    function isRetired(uint256 tokenId) external view returns (bool) {
+        return tokenMetadata[tokenId].retired;
+    }
+
+    /**
+     * @dev Grant MINTER_ROLE to an address (e.g. the marketplace or proof verifier contract).
+     */
+    function addMinter(address minter) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        _grantRole(MINTER_ROLE, minter);
+        emit MinterAdded(minter);
+    }
+
+    /**
+     * @dev Revoke MINTER_ROLE from an address.
+     */
+    function removeMinter(address minter) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        _revokeRole(MINTER_ROLE, minter);
+        emit MinterRemoved(minter);
+    }
+
+    /**
+     * @dev Returns the total number of tokens minted so far.
+     */
+    function totalSupply() external view returns (uint256) {
+        return _tokenIdCounter.current();
+    }
+
+    // --- Overrides required by Solidity for multiple inheritance ---
+
+    function tokenURI(uint256 tokenId)
+        public
+        view
+        override(ERC721, ERC721URIStorage)
+        returns (string memory)
+    {
+        return super.tokenURI(tokenId);
+    }
+
+    function supportsInterface(bytes4 interfaceId)
+        public
+        view
+        override(ERC721, ERC721URIStorage, AccessControl)
+        returns (bool)
+    {
+        return super.supportsInterface(interfaceId);
     }
 }
