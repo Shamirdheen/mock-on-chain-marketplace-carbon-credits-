@@ -12,6 +12,8 @@ services:
       - mongo_data:/data/db
     environment:
       MONGO_INITDB_DATABASE: carbonchain
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER:-admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASS:?MONGO_PASS must be set}
 
   # ── Redis (for future caching) ─────────────────────────────────────────────────
   redis:
@@ -36,9 +38,9 @@ services:
       - mongo
       - redis
     environment:
-      MONGO_URL: mongodb://mongo:27017
+      MONGO_URL: mongodb://${MONGO_USER:-admin}:${MONGO_PASS:?MONGO_PASS must be set}@mongo:27017
       DB_NAME: carbonchain
-      JWT_SECRET: ${JWT_SECRET:-change_me_in_production}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:5173}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
