@@ -1,24 +1,21 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
+pragma solidity ^0.8.28;
 
 import "@openzeppelin/contracts/token/ERC721/ERC721.sol";
 import "@openzeppelin/contracts/token/ERC721/extensions/ERC721URIStorage.sol";
 import "@openzeppelin/contracts/access/AccessControl.sol";
-import "@openzeppelin/contracts/utils/Counters.sol";
 
 /**
  * @title CarbonCreditToken
  * @dev ERC721 token representing verified carbon credits.
- *      Fixes the recursive _setTokenURI bug from the original contract.
  *      Uses ERC721URIStorage for per-token metadata.
  *      Uses AccessControl for role-based minting (marketplace + proof verifier can mint).
+ *      Updated for OpenZeppelin v5 (Counters removed, plain uint256 counter used).
  */
 contract CarbonCreditToken is ERC721, ERC721URIStorage, AccessControl {
-    using Counters for Counters.Counter;
-
     bytes32 public constant MINTER_ROLE = keccak256("MINTER_ROLE");
 
-    Counters.Counter private _tokenIdCounter;
+    uint256 private _tokenIdCounter;
 
     // On-chain metadata for each carbon credit token
     struct CarbonCreditMetadata {
@@ -45,9 +42,9 @@ contract CarbonCreditToken is ERC721, ERC721URIStorage, AccessControl {
     event MinterAdded(address indexed minter);
     event MinterRemoved(address indexed minter);
 
-    constructor() ERC721("CarbonCreditToken", "CCT") {
-        _grantRole(DEFAULT_ADMIN_ROLE, msg.sender);
-        _grantRole(MINTER_ROLE, msg.sender);
+    constructor(address initialOwner) ERC721("CarbonCreditToken", "CCT") {
+        _grantRole(DEFAULT_ADMIN_ROLE, initialOwner);
+        _grantRole(MINTER_ROLE, initialOwner);
     }
 
     /**
@@ -70,8 +67,7 @@ contract CarbonCreditToken is ERC721, ERC721URIStorage, AccessControl {
         require(to != address(0), "Cannot mint to zero address");
         require(quantity > 0, "Quantity must be greater than zero");
 
-        uint256 tokenId = _tokenIdCounter.current();
-        _tokenIdCounter.increment();
+        uint256 tokenId = _tokenIdCounter++;
 
         _safeMint(to, tokenId);
         _setTokenURI(tokenId, uri);
@@ -128,7 +124,7 @@ contract CarbonCreditToken is ERC721, ERC721URIStorage, AccessControl {
      * @dev Returns the total number of tokens minted so far.
      */
     function totalSupply() external view returns (uint256) {
-        return _tokenIdCounter.current();
+        return _tokenIdCounter;
     }
 
     // --- Overrides required by Solidity for multiple inheritance ---

@@ -3,7 +3,7 @@
  *
  * Provides ethers.js Contract instances for all deployed CarbonChain contracts.
  * ABIs are embedded here so the frontend works without a build step for ABI generation.
- * Contract addresses are read from environment variables (REACT_APP_*).
+ * Contract addresses are read from environment variables (VITE_*).
  */
 
 import { ethers } from "ethers";
@@ -12,12 +12,12 @@ import { getSigner, getReadOnlyProvider } from "./blockchain";
 // ─── Contract addresses (set via .env) ────────────────────────────────────────
 
 export const CONTRACT_ADDRESSES = {
-  carbonToken:       process.env.REACT_APP_CARBON_TOKEN_ADDRESS       || "",
-  proofVerification: process.env.REACT_APP_PROOF_VERIFICATION_ADDRESS || "",
-  marketplace:       process.env.REACT_APP_MARKETPLACE_ADDRESS        || "",
-  retirement:        process.env.REACT_APP_RETIREMENT_ADDRESS         || "",
-  escrow:            process.env.REACT_APP_ESCROW_ADDRESS             || "",
-  staking:           process.env.REACT_APP_STAKING_ADDRESS            || "",
+  carbonToken:       import.meta.env.VITE_CARBON_TOKEN_ADDRESS       || "",
+  proofVerification: import.meta.env.VITE_PROOF_VERIFICATION_ADDRESS || "",
+  marketplace:       import.meta.env.VITE_MARKETPLACE_ADDRESS        || "",
+  retirement:        import.meta.env.VITE_RETIREMENT_ADDRESS         || "",
+  escrow:            import.meta.env.VITE_ESCROW_ADDRESS             || "",
+  staking:           import.meta.env.VITE_STAKING_ADDRESS            || "",
 };
 
 // ─── Minimal ABIs (only the functions used by the frontend) ───────────────────
@@ -148,7 +148,7 @@ export async function submitProofOnChain(evidenceHash, proofType, location, quan
  */
 export async function createListingOnChain(tokenId, priceEth, quantity) {
   const contract = await getWritableContract("marketplace");
-  const priceWei = ethers.utils.parseEther(priceEth.toString());
+  const priceWei = ethers.parseEther(priceEth.toString());
   const tx = await contract.createListing(tokenId, priceWei, quantity);
   return tx;
 }
@@ -161,7 +161,7 @@ export async function createListingOnChain(tokenId, priceEth, quantity) {
 export async function purchaseCreditOnChain(listingId, totalEth) {
   const contract = await getWritableContract("marketplace");
   const tx = await contract.purchaseCredit(listingId, {
-    value: ethers.utils.parseEther(totalEth.toString()),
+    value: ethers.parseEther(totalEth.toString()),
   });
   return tx;
 }
@@ -175,7 +175,7 @@ export async function purchaseCreditOnChain(listingId, totalEth) {
 export async function makeOfferOnChain(tokenId, durationSec, offerEth) {
   const contract = await getWritableContract("marketplace");
   const tx = await contract.makeOffer(tokenId, durationSec, {
-    value: ethers.utils.parseEther(offerEth.toString()),
+    value: ethers.parseEther(offerEth.toString()),
   });
   return tx;
 }
