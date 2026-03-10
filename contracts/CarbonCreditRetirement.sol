@@ -62,6 +62,10 @@ contract CarbonCreditRetirement is AccessControl, ReentrancyGuard {
 
         _grantRole(DEFAULT_ADMIN_ROLE, msg.sender);
         _grantRole(ADMIN_ROLE, msg.sender);
+
+        // Grant this contract the RETIREMENT_ROLE on the token contract
+        // so it can call retire() on behalf of token owners
+        carbonToken.grantRole(carbonToken.RETIREMENT_ROLE(), address(this));
     }
 
     /**

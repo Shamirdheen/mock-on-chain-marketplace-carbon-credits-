@@ -14,6 +14,7 @@ import "@openzeppelin/contracts/access/AccessControl.sol";
  */
 contract CarbonCreditToken is ERC721, ERC721URIStorage, AccessControl {
     bytes32 public constant MINTER_ROLE = keccak256("MINTER_ROLE");
+    bytes32 public constant RETIREMENT_ROLE = keccak256("RETIREMENT_ROLE");
 
     uint256 private _tokenIdCounter;
 
@@ -87,14 +88,18 @@ contract CarbonCreditToken is ERC721, ERC721URIStorage, AccessControl {
 
     /**
      * @dev Retire a carbon credit token (marks it as permanently used).
-     *      Only the token owner may retire. Retirement is irreversible.
+     *      The token owner OR an address with RETIREMENT_ROLE may retire.
+     *      Retirement is irreversible.
      * @param tokenId ID of the token to retire
      */
     function retire(uint256 tokenId) external {
-        require(ownerOf(tokenId) == msg.sender, "Only token owner can retire");
+        require(
+            ownerOf(tokenId) == msg.sender || hasRole(RETIREMENT_ROLE, msg.sender),
+            "Not token owner or authorized retiree"
+        );
         require(!tokenMetadata[tokenId].retired, "Token already retired");
         tokenMetadata[tokenId].retired = true;
-        emit CarbonCreditRetired(tokenId, msg.sender);
+        emit CarbonCreditRetired(tokenId, ownerOf(tokenId));
     }
 
     /**
