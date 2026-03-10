@@ -1,5 +1,5 @@
 /**
- * WalletConnect.js
+ * WalletConnect.jsx
  *
  * MetaMask / EIP-1193 wallet connection component.
  * Features:
