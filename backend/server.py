@@ -16,6 +16,12 @@ from jose import jwt, JWTError
 from passlib.context import CryptContext
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
+# Web3 blockchain integration (gracefully degrades if node is unavailable)
+try:
+    from blockchain import bc as _bc
+except Exception:
+    _bc = None
+
 app = FastAPI(title="CarbonChain Marketplace API")
 
 app.add_middleware(
@@ -136,6 +142,9 @@ def require_admin(user=Depends(get_current_user)):
     return user
 
 def generate_blockchain_hash():
+    """Generate a blockchain hash. When a Web3 node is available this is
+    replaced by real transaction hashes from on-chain calls. This fallback
+    produces a deterministic-looking mock hash for development/testing."""
     rand = uuid.uuid4().hex + str(datetime.now(timezone.utc).timestamp())
     return "0x" + hashlib.sha256(rand.encode()).hexdigest()
 
@@ -475,7 +484,42 @@ def seed_data():
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "service": "CarbonChain Marketplace"}
+    blockchain_status = "connected" if (_bc and _bc.connected) else "unavailable"
+    chain_id = _bc.get_chain_id() if _bc else None
+    return {
+        "status": "ok",
+        "service": "CarbonChain Marketplace",
+        "blockchain": blockchain_status,
+        "chain_id": chain_id,
+    }
+
+# ============ BLOCKCHAIN VERIFICATION ============
+
+@app.get("/api/blockchain/verify/{tx_hash}")
+def verify_transaction(tx_hash: str):
+    """Verify any transaction on-chain by its hash."""
+    if not _bc:
+        raise HTTPException(status_code=503, detail="Blockchain node not available")
+    result = _bc.verify_transaction(tx_hash)
+    if not result:
+        raise HTTPException(status_code=404, detail="Transaction not found or blockchain unavailable")
+    return result
+
+@app.get("/api/blockchain/status")
+def blockchain_status():
+    """Return the blockchain connection status and deployed contract addresses."""
+    return {
+        "connected": _bc.connected if _bc else False,
+        "chain_id": _bc.get_chain_id() if _bc else None,
+        "contracts": {
+            "carbon_token":       os.getenv("CARBON_TOKEN_ADDRESS", ""),
+            "proof_verification": os.getenv("PROOF_VERIFICATION_ADDRESS", ""),
+            "marketplace":        os.getenv("MARKETPLACE_ADDRESS", ""),
+            "retirement":         os.getenv("RETIREMENT_ADDRESS", ""),
+            "escrow":             os.getenv("ESCROW_ADDRESS", ""),
+            "staking":            os.getenv("STAKING_ADDRESS", ""),
+        },
+    }
 
 # ============ AUTH ROUTES ============
 
@@ -555,6 +599,17 @@ def connect_wallet(req: WalletConnectRequest, user=Depends(get_current_user)):
 def submit_proof(req: ProofSubmitRequest, user=Depends(get_current_user)):
     proof_id = str(uuid.uuid4())
     ai_score, ai_confidence = calculate_carbon_score(req.proof_type, req.quantity_claimed, req.description)
+
+    # Attempt on-chain proof submission (evidence_url used as the IPFS/hash reference)
+    on_chain_tx, on_chain_proof_id = (None, None)
+    if _bc:
+        on_chain_tx, on_chain_proof_id = _bc.submit_proof(
+            evidence_hash=req.evidence_url or proof_id,
+            proof_type=req.proof_type,
+            location=req.location or "",
+            quantity=max(1, int(req.quantity_claimed)),
+        )
+
     proof = {
         "proof_id": proof_id,
         "user_id": user["user_id"],
@@ -569,7 +624,8 @@ def submit_proof(req: ProofSubmitRequest, user=Depends(get_current_user)):
         "ai_confidence": ai_confidence,
         "admin_notes": "",
         "verified_quantity": None,
-        "blockchain_hash": "",
+        "blockchain_hash": on_chain_tx or "",
+        "on_chain_proof_id": on_chain_proof_id,  # sequential on-chain ID for contract calls
         "created_at": datetime.now(timezone.utc).isoformat(),
         "updated_at": datetime.now(timezone.utc).isoformat()
     }
@@ -579,6 +635,7 @@ def submit_proof(req: ProofSubmitRequest, user=Depends(get_current_user)):
         "ai_score": ai_score,
         "ai_confidence": ai_confidence,
         "status": "pending",
+        "blockchain_hash": on_chain_tx or "",
         "message": "Proof submitted. AI score calculated. Awaiting admin verification."
     }
 
@@ -605,7 +662,18 @@ def verify_proof(proof_id: str, req: VerifyProofRequest, user=Depends(require_ad
         raise HTTPException(status_code=400, detail="Proof already processed")
 
     verified_qty = req.verified_quantity if req.verified_quantity else proof["ai_score"]
-    blockchain_hash = generate_blockchain_hash()
+
+    # Use the stored on-chain proof ID if available
+    on_chain_proof_id = proof.get("on_chain_proof_id")
+    on_chain_tx = None
+    if _bc and on_chain_proof_id is not None:
+        if req.status == "approved":
+            token_uri = f"ipfs://carbonchain/{proof_id}"
+            on_chain_tx = _bc.approve_proof(on_chain_proof_id, token_uri)
+        else:
+            on_chain_tx = _bc.reject_proof(on_chain_proof_id, req.admin_notes or "Rejected by admin")
+
+    blockchain_hash = on_chain_tx or generate_blockchain_hash()
 
     proofs_col.update_one(
         {"proof_id": proof_id},
@@ -620,6 +688,23 @@ def verify_proof(proof_id: str, req: VerifyProofRequest, user=Depends(require_ad
 
     if req.status == "approved":
         token_id = str(uuid.uuid4())
+        mint_tx = blockchain_hash
+        on_chain_token_id = None
+        if _bc:
+            owner_user = users_col.find_one({"user_id": proof["user_id"]}, {"_id": 0, "wallet_address": 1})
+            wallet = owner_user.get("wallet_address", "") if owner_user else ""
+            if wallet:
+                mint_tx_hash, on_chain_token_id = _bc.mint_token(
+                    to_address=wallet,
+                    token_uri=f"ipfs://carbonchain/{proof_id}",
+                    proof_id=proof_id,
+                    quantity=max(1, int(verified_qty)),
+                    proof_type=proof.get("proof_type", "other"),
+                    location=proof.get("location", ""),
+                )
+                if mint_tx_hash:
+                    mint_tx = mint_tx_hash
+
         tokens_col.insert_one({
             "token_id": token_id,
             "proof_id": proof_id,
@@ -630,7 +715,8 @@ def verify_proof(proof_id: str, req: VerifyProofRequest, user=Depends(require_ad
             "retired_quantity": 0,
             "listed_quantity": 0,
             "price_at_mint": get_market_price(),
-            "blockchain_hash": generate_blockchain_hash(),
+            "blockchain_hash": mint_tx,
+            "on_chain_token_id": on_chain_token_id,  # sequential on-chain token ID
             "contract_address": f"0x{''.join(random.choices('0123456789abcdef', k=40))}",
             "status": "active",
             "created_at": datetime.now(timezone.utc).isoformat()
@@ -663,7 +749,20 @@ def retire_token(token_id: str, req: RetireRequest, user=Depends(get_current_use
     if token["available_quantity"] < req.quantity:
         raise HTTPException(status_code=400, detail="Insufficient available quantity")
 
-    blockchain_hash = generate_blockchain_hash()
+    # Attempt on-chain retirement via CarbonCreditRetirement contract
+    # Use the stored on-chain token ID if available
+    on_chain_token_id = token.get("on_chain_token_id")
+    on_chain_tx = None
+    if _bc and on_chain_token_id is not None:
+        user_data = users_col.find_one({"user_id": user["user_id"]}, {"_id": 0, "name": 1})
+        beneficiary = (user_data.get("name") or "Anonymous") if user_data else "Anonymous"
+        on_chain_tx = _bc.retire_credit(
+            token_id=on_chain_token_id,
+            beneficiary=beneficiary,
+            reason=req.reason or "Carbon offset commitment",
+        )
+
+    blockchain_hash = on_chain_tx or generate_blockchain_hash()
     tokens_col.update_one(
         {"token_id": token_id},
         {"$inc": {"available_quantity": -req.quantity, "retired_quantity": req.quantity}}
@@ -730,7 +829,19 @@ def create_listing(req: ListingCreateRequest, user=Depends(get_current_user)):
         raise HTTPException(status_code=400, detail="Insufficient available quantity")
 
     listing_id = str(uuid.uuid4())
-    blockchain_hash = generate_blockchain_hash()
+
+    # Use the stored on-chain token ID if available
+    on_chain_token_id = token.get("on_chain_token_id")
+    on_chain_tx, on_chain_listing_id = (None, None)
+    if _bc and on_chain_token_id is not None:
+        price_wei = int(req.price_per_unit * 1e18)  # convert ETH to wei
+        on_chain_tx, on_chain_listing_id = _bc.create_listing(
+            token_id=on_chain_token_id,
+            price_per_unit_wei=price_wei,
+            quantity=max(1, int(req.quantity)),
+        )
+
+    blockchain_hash = on_chain_tx or generate_blockchain_hash()
     listings_col.insert_one({
         "listing_id": listing_id,
         "token_id": req.token_id,
@@ -740,6 +851,7 @@ def create_listing(req: ListingCreateRequest, user=Depends(get_current_user)):
         "remaining_quantity": req.quantity,
         "status": "active",
         "blockchain_hash": blockchain_hash,
+        "on_chain_listing_id": on_chain_listing_id,  # sequential on-chain listing ID
         "created_at": datetime.now(timezone.utc).isoformat()
     })
     tokens_col.update_one(
