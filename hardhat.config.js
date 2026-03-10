@@ -3,13 +3,13 @@ require("dotenv").config();
 
 const PRIVATE_KEY = process.env.DEPLOYER_PRIVATE_KEY || "0x" + "0".repeat(64);
 const SEPOLIA_RPC  = process.env.SEPOLIA_RPC_URL    || "";
-const MUMBAI_RPC   = process.env.MUMBAI_RPC_URL     || "";
+const AMOY_RPC     = process.env.AMOY_RPC_URL       || "";
 const ETHERSCAN_KEY = process.env.ETHERSCAN_API_KEY || "";
 
 /** @type import('hardhat/config').HardhatUserConfig */
 module.exports = {
   solidity: {
-    version: "0.8.20",
+    version: "0.8.28",
     settings: {
       optimizer: {
         enabled: true,
@@ -32,11 +32,11 @@ module.exports = {
       accounts: PRIVATE_KEY !== "0x" + "0".repeat(64) ? [PRIVATE_KEY] : [],
       chainId: 11155111,
     },
-    // Polygon Mumbai testnet
-    mumbai: {
-      url: MUMBAI_RPC,
+    // Polygon Amoy testnet (replaces deprecated Mumbai)
+    amoy: {
+      url: AMOY_RPC,
       accounts: PRIVATE_KEY !== "0x" + "0".repeat(64) ? [PRIVATE_KEY] : [],
-      chainId: 80001,
+      chainId: 80002,
     },
   },
   etherscan: {

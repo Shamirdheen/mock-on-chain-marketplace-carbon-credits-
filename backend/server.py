@@ -5,16 +5,21 @@ import random
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 from dotenv import load_dotenv
+from contextlib import asynccontextmanager
 
 load_dotenv()
 
-from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from pymongo import MongoClient
-from jose import jwt, JWTError
+from motor.motor_asyncio import AsyncIOMotorClient
+import jwt
 from passlib.context import CryptContext
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+from ai_scoring import ai_carbon_score
 
 # Web3 blockchain integration (gracefully degrades if node is unavailable)
 try:
@@ -22,21 +27,11 @@ try:
 except Exception:
     _bc = None
 
-app = FastAPI(title="CarbonChain Marketplace API")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 MONGO_URL = os.environ.get("MONGO_URL")
 DB_NAME = os.environ.get("DB_NAME")
 JWT_SECRET = os.environ.get("JWT_SECRET")
 
-client = MongoClient(MONGO_URL)
+client = AsyncIOMotorClient(MONGO_URL)
 db = client[DB_NAME]
 
 users_col = db["users"]
@@ -51,6 +46,28 @@ activities_col = db["activities"]
 badges_col = db["badges"]
 certificates_col = db["certificates"]
 stakes_col = db["stakes"]
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await seed_data()
+    yield
+
+
+app = FastAPI(title="CarbonChain Marketplace API", lifespan=lifespan)
+
+ALLOWED_ORIGINS = os.environ.get("ALLOWED_ORIGINS", "http://localhost:3000,http://localhost:5173").split(",")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+limiter = Limiter(key_func=get_remote_address)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 security = HTTPBearer()
@@ -125,15 +142,15 @@ def create_token(user_id: str, role: str):
     }
     return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
 
-def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
+async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
     try:
         payload = jwt.decode(credentials.credentials, JWT_SECRET, algorithms=["HS256"])
         user_id = payload.get("sub")
-        user = users_col.find_one({"user_id": user_id}, {"_id": 0})
+        user = await users_col.find_one({"user_id": user_id}, {"_id": 0})
         if not user:
             raise HTTPException(status_code=401, detail="User not found")
         return user
-    except JWTError:
+    except jwt.exceptions.PyJWTError:
         raise HTTPException(status_code=401, detail="Invalid token")
 
 def require_admin(user=Depends(get_current_user)):
@@ -163,24 +180,26 @@ def calculate_carbon_score(proof_type: str, quantity: float, description: str):
     confidence = min(95, 60 + len(description) * 0.5)
     return round(score, 4), round(confidence, 1)
 
-def get_market_price():
-    latest = market_data_col.find_one(sort=[("timestamp", -1)], projection={"_id": 0})
-    if latest:
-        return latest["price"]
+async def get_market_price():
+    cursor = market_data_col.find({}, {"_id": 0}).sort("timestamp", -1).limit(1)
+    results = await cursor.to_list(length=1)
+    if results:
+        return results[0]["price"]
     return 28.50
 
-def calculate_green_score(user_id: str):
+async def calculate_green_score(user_id: str):
     """Dynamic eco reputation score 0-1000 based on multiple factors"""
-    u = users_col.find_one({"user_id": user_id}, {"_id": 0})
+    u = await users_col.find_one({"user_id": user_id}, {"_id": 0})
     if not u:
         return 0, {}
 
     credits = u.get("total_credits", 0)
     retired = u.get("total_retired", 0)
-    proofs_approved = proofs_col.count_documents({"user_id": user_id, "status": "approved"})
-    buy_count = transactions_col.count_documents({"buyer_id": user_id, "type": "buy"})
-    retire_count = transactions_col.count_documents({"buyer_id": user_id, "type": "retire"})
-    staked = sum(s.get("quantity", 0) for s in stakes_col.find({"user_id": user_id, "status": "active"}, {"_id": 0}))
+    proofs_approved = await proofs_col.count_documents({"user_id": user_id, "status": "approved"})
+    buy_count = await transactions_col.count_documents({"buyer_id": user_id, "type": "buy"})
+    retire_count = await transactions_col.count_documents({"buyer_id": user_id, "type": "retire"})
+    stakes_list = await stakes_col.find({"user_id": user_id, "status": "active"}, {"_id": 0}).to_list(length=None)
+    staked = sum(s.get("quantity", 0) for s in stakes_list)
     days_active = 0
     if u.get("created_at"):
         try:
@@ -223,37 +242,61 @@ def get_impact_equivalents(tonnes_co2: float):
     }
 
 BADGE_DEFINITIONS = [
-    {"id": "first_proof", "name": "Genesis Prover", "desc": "Submitted your first carbon proof", "icon": "leaf", "condition": lambda uid: proofs_col.count_documents({"user_id": uid}) >= 1},
-    {"id": "first_retire", "name": "First Burn", "desc": "Retired your first carbon credits", "icon": "flame", "condition": lambda uid: transactions_col.count_documents({"buyer_id": uid, "type": "retire"}) >= 1},
-    {"id": "trader_10", "name": "Active Trader", "desc": "Completed 10 trades", "icon": "arrow-left-right", "condition": lambda uid: transactions_col.count_documents({"$or": [{"buyer_id": uid}, {"seller_id": uid}], "type": "buy"}) >= 10},
-    {"id": "retire_10", "name": "Carbon Warrior", "desc": "Retired 10+ tonnes of CO2", "icon": "shield", "condition": lambda uid: (users_col.find_one({"user_id": uid}, {"_id": 0}) or {}).get("total_retired", 0) >= 10},
-    {"id": "green_100", "name": "Green Century", "desc": "Reached Green Score of 100+", "icon": "award", "condition": lambda uid: calculate_green_score(uid)[0] >= 100},
-    {"id": "green_500", "name": "Eco Champion", "desc": "Reached Green Score of 500+", "icon": "crown", "condition": lambda uid: calculate_green_score(uid)[0] >= 500},
-    {"id": "staker", "name": "Diamond Hands", "desc": "Staked credits for green rewards", "icon": "lock", "condition": lambda uid: stakes_col.count_documents({"user_id": uid}) >= 1},
-    {"id": "collector_5", "name": "Collector", "desc": "Own 5+ different tokens", "icon": "grid", "condition": lambda uid: tokens_col.count_documents({"owner_id": uid}) >= 5},
-    {"id": "whale", "name": "Carbon Whale", "desc": "Hold 100+ total credits", "icon": "trending-up", "condition": lambda uid: (users_col.find_one({"user_id": uid}, {"_id": 0}) or {}).get("total_credits", 0) >= 100},
+    {"id": "first_proof", "name": "Genesis Prover", "desc": "Submitted your first carbon proof", "icon": "leaf"},
+    {"id": "first_retire", "name": "First Burn", "desc": "Retired your first carbon credits", "icon": "flame"},
+    {"id": "trader_10", "name": "Active Trader", "desc": "Completed 10 trades", "icon": "arrow-left-right"},
+    {"id": "retire_10", "name": "Carbon Warrior", "desc": "Retired 10+ tonnes of CO2", "icon": "shield"},
+    {"id": "green_100", "name": "Green Century", "desc": "Reached Green Score of 100+", "icon": "award"},
+    {"id": "green_500", "name": "Eco Champion", "desc": "Reached Green Score of 500+", "icon": "crown"},
+    {"id": "staker", "name": "Diamond Hands", "desc": "Staked credits for green rewards", "icon": "lock"},
+    {"id": "collector_5", "name": "Collector", "desc": "Own 5+ different tokens", "icon": "grid"},
+    {"id": "whale", "name": "Carbon Whale", "desc": "Hold 100+ total credits", "icon": "trending-up"},
 ]
+
+async def check_badge_condition(badge_id: str, uid: str) -> bool:
+    if badge_id == "first_proof":
+        return await proofs_col.count_documents({"user_id": uid}) >= 1
+    elif badge_id == "first_retire":
+        return await transactions_col.count_documents({"buyer_id": uid, "type": "retire"}) >= 1
+    elif badge_id == "trader_10":
+        return await transactions_col.count_documents({"$or": [{"buyer_id": uid}, {"seller_id": uid}], "type": "buy"}) >= 10
+    elif badge_id == "retire_10":
+        u = await users_col.find_one({"user_id": uid}, {"_id": 0})
+        return (u or {}).get("total_retired", 0) >= 10
+    elif badge_id == "green_100":
+        score, _ = await calculate_green_score(uid)
+        return score >= 100
+    elif badge_id == "green_500":
+        score, _ = await calculate_green_score(uid)
+        return score >= 500
+    elif badge_id == "staker":
+        return await stakes_col.count_documents({"user_id": uid}) >= 1
+    elif badge_id == "collector_5":
+        return await tokens_col.count_documents({"owner_id": uid}) >= 5
+    elif badge_id == "whale":
+        u = await users_col.find_one({"user_id": uid}, {"_id": 0})
+        return (u or {}).get("total_credits", 0) >= 100
+    return False
 
 # ============ SEED DATA ============
 
-@app.on_event("startup")
-def seed_data():
-    users_col.create_index("user_id", unique=True)
-    users_col.create_index("email", unique=True)
-    proofs_col.create_index("proof_id", unique=True)
-    tokens_col.create_index("token_id", unique=True)
-    listings_col.create_index("listing_id", unique=True)
-    transactions_col.create_index("tx_id", unique=True)
-    offers_col.create_index("offer_id", unique=True)
-    activities_col.create_index("created_at", expireAfterSeconds=604800)
-    favorites_col.create_index([("user_id", 1), ("token_id", 1)], unique=True)
-    badges_col.create_index([("user_id", 1), ("badge_id", 1)], unique=True)
-    certificates_col.create_index("cert_id", unique=True)
-    stakes_col.create_index("stake_id", unique=True)
+async def seed_data():
+    await users_col.create_index("user_id", unique=True)
+    await users_col.create_index("email", unique=True)
+    await proofs_col.create_index("proof_id", unique=True)
+    await tokens_col.create_index("token_id", unique=True)
+    await listings_col.create_index("listing_id", unique=True)
+    await transactions_col.create_index("tx_id", unique=True)
+    await offers_col.create_index("offer_id", unique=True)
+    await activities_col.create_index("created_at", expireAfterSeconds=604800)
+    await favorites_col.create_index([("user_id", 1), ("token_id", 1)], unique=True)
+    await badges_col.create_index([("user_id", 1), ("badge_id", 1)], unique=True)
+    await certificates_col.create_index("cert_id", unique=True)
+    await stakes_col.create_index("stake_id", unique=True)
 
-    if users_col.count_documents({}) == 0:
+    if await users_col.count_documents({}) == 0:
         admin_id = str(uuid.uuid4())
-        users_col.insert_one({
+        await users_col.insert_one({
             "user_id": admin_id,
             "email": "admin@carbonchain.io",
             "password": pwd_context.hash("admin123"),
@@ -273,7 +316,7 @@ def seed_data():
             ("Dave Wind", "dave@example.com"),
         ]):
             uid = str(uuid.uuid4())
-            users_col.insert_one({
+            await users_col.insert_one({
                 "user_id": uid,
                 "email": email,
                 "password": pwd_context.hash("password123"),
@@ -299,12 +342,16 @@ def seed_data():
             "reforestation": "Ancient Forests",
             "certificate": "Gold Standard",
         }
+
+        # Market price defaults to 28.50 since market data not yet seeded
+        mp = await get_market_price()
+
         for i, uid in enumerate(demo_users):
             pt = proof_types[i % len(proof_types)]
             pid = str(uuid.uuid4())
             qty = random.uniform(50, 500)
             score, confidence = calculate_carbon_score(pt, qty, "Demo proof with valid documentation")
-            proofs_col.insert_one({
+            await proofs_col.insert_one({
                 "proof_id": pid,
                 "user_id": uid,
                 "proof_type": pt,
@@ -325,7 +372,7 @@ def seed_data():
 
             tid = str(uuid.uuid4())
             created_at = (datetime.now(timezone.utc) - timedelta(days=random.randint(5, 60))).isoformat()
-            tokens_col.insert_one({
+            await tokens_col.insert_one({
                 "token_id": tid,
                 "proof_id": pid,
                 "owner_id": uid,
@@ -334,7 +381,7 @@ def seed_data():
                 "available_quantity": score * 0.7,
                 "retired_quantity": score * 0.1,
                 "listed_quantity": score * 0.2,
-                "price_at_mint": get_market_price(),
+                "price_at_mint": mp,
                 "blockchain_hash": generate_blockchain_hash(),
                 "contract_address": f"0x{''.join(random.choices('0123456789abcdef', k=40))}",
                 "status": "active",
@@ -348,11 +395,11 @@ def seed_data():
 
             lid = str(uuid.uuid4())
             list_qty = score * 0.2
-            listings_col.insert_one({
+            await listings_col.insert_one({
                 "listing_id": lid,
                 "token_id": tid,
                 "seller_id": uid,
-                "price_per_unit": round(get_market_price() + random.uniform(-5, 10), 2),
+                "price_per_unit": round(mp + random.uniform(-5, 10), 2),
                 "quantity": round(list_qty, 4),
                 "remaining_quantity": round(list_qty, 4),
                 "status": "active",
@@ -366,7 +413,7 @@ def seed_data():
             base = 28.50
             price = base + random.uniform(-3, 5) + (d * 0.02)
             volume = random.randint(500, 5000)
-            market_data_col.insert_one({
+            await market_data_col.insert_one({
                 "timestamp": ts,
                 "price": round(price, 2),
                 "volume": volume,
@@ -374,15 +421,18 @@ def seed_data():
                 "low": round(price - random.uniform(0.5, 2), 2),
             })
 
+        # Refresh market price now that market data is seeded
+        mp = await get_market_price()
+
         for _ in range(20):
             buyer = random.choice(demo_users)
             seller = random.choice([u for u in demo_users if u != buyer])
             qty = round(random.uniform(0.5, 5), 4)
-            price = round(get_market_price() * qty, 2)
+            price = round(mp * qty, 2)
             tx_time = (now - timedelta(days=random.randint(1, 60), hours=random.randint(0, 23))).isoformat()
             tx_type = random.choice(["buy", "sell", "retire"])
             tx_id = str(uuid.uuid4())
-            transactions_col.insert_one({
+            await transactions_col.insert_one({
                 "tx_id": tx_id,
                 "type": tx_type,
                 "buyer_id": buyer,
@@ -393,9 +443,9 @@ def seed_data():
                 "status": "completed",
                 "created_at": tx_time,
             })
-            buyer_info = users_col.find_one({"user_id": buyer}, {"_id": 0, "name": 1})
-            seller_info = users_col.find_one({"user_id": seller}, {"_id": 0, "name": 1})
-            activities_col.insert_one({
+            buyer_info = await users_col.find_one({"user_id": buyer}, {"_id": 0, "name": 1})
+            seller_info = await users_col.find_one({"user_id": seller}, {"_id": 0, "name": 1})
+            await activities_col.insert_one({
                 "activity_id": str(uuid.uuid4()),
                 "type": tx_type,
                 "from_user": seller_info["name"] if seller_info else "Unknown",
@@ -411,15 +461,15 @@ def seed_data():
         # Seed some offers
         for _ in range(8):
             offerer = random.choice(demo_users)
-            all_tokens = list(tokens_col.find({"owner_id": {"$ne": offerer}}, {"_id": 0, "token_id": 1, "owner_id": 1}))
+            all_tokens = await tokens_col.find({"owner_id": {"$ne": offerer}}, {"_id": 0, "token_id": 1, "owner_id": 1}).to_list(length=None)
             if all_tokens:
                 target = random.choice(all_tokens)
-                offers_col.insert_one({
+                await offers_col.insert_one({
                     "offer_id": str(uuid.uuid4()),
                     "token_id": target["token_id"],
                     "offerer_id": offerer,
                     "owner_id": target["owner_id"],
-                    "price": round(get_market_price() * random.uniform(0.8, 1.2), 2),
+                    "price": round(mp * random.uniform(0.8, 1.2), 2),
                     "message": random.choice(["Interested in this credit!", "Great project, would love to acquire.", "Fair offer for quality credits."]),
                     "status": random.choice(["pending", "pending", "accepted", "rejected"]),
                     "blockchain_hash": generate_blockchain_hash(),
@@ -428,12 +478,12 @@ def seed_data():
 
         # Seed stakes
         for uid in demo_users[:2]:
-            user_tokens = list(tokens_col.find({"owner_id": uid, "available_quantity": {"$gt": 0.5}}, {"_id": 0}))
+            user_tokens = await tokens_col.find({"owner_id": uid, "available_quantity": {"$gt": 0.5}}, {"_id": 0}).to_list(length=None)
             if user_tokens:
                 t = user_tokens[0]
                 stake_qty = round(t["available_quantity"] * 0.3, 4)
                 started = (now - timedelta(days=random.randint(5, 30))).isoformat()
-                stakes_col.insert_one({
+                await stakes_col.insert_one({
                     "stake_id": str(uuid.uuid4()),
                     "user_id": uid,
                     "token_id": t["token_id"],
@@ -444,15 +494,15 @@ def seed_data():
                     "started_at": started,
                     "created_at": started,
                 })
-                tokens_col.update_one({"token_id": t["token_id"]}, {"$inc": {"available_quantity": -stake_qty}})
+                await tokens_col.update_one({"token_id": t["token_id"]}, {"$inc": {"available_quantity": -stake_qty}})
 
         # Seed retirement certificates
         for uid in demo_users[:2]:
-            retired_txns = list(transactions_col.find({"buyer_id": uid, "type": "retire"}, {"_id": 0}).limit(1))
+            retired_txns = await transactions_col.find({"buyer_id": uid, "type": "retire"}, {"_id": 0}).limit(1).to_list(length=1)
             if retired_txns:
                 tx = retired_txns[0]
                 impact = get_impact_equivalents(tx["quantity"])
-                certificates_col.insert_one({
+                await certificates_col.insert_one({
                     "cert_id": str(uuid.uuid4()),
                     "user_id": uid,
                     "tx_id": tx["tx_id"],
@@ -468,8 +518,8 @@ def seed_data():
         for uid in demo_users:
             for badge_def in BADGE_DEFINITIONS:
                 try:
-                    if badge_def["condition"](uid):
-                        badges_col.insert_one({
+                    if await check_badge_condition(badge_def["id"], uid):
+                        await badges_col.insert_one({
                             "user_id": uid,
                             "badge_id": badge_def["id"],
                             "name": badge_def["name"],
@@ -483,7 +533,7 @@ def seed_data():
 # ============ HEALTH ============
 
 @app.get("/api/health")
-def health():
+async def health():
     blockchain_status = "connected" if (_bc and _bc.connected) else "unavailable"
     chain_id = _bc.get_chain_id() if _bc else None
     return {
@@ -496,7 +546,7 @@ def health():
 # ============ BLOCKCHAIN VERIFICATION ============
 
 @app.get("/api/blockchain/verify/{tx_hash}")
-def verify_transaction(tx_hash: str):
+async def verify_transaction(tx_hash: str):
     """Verify any transaction on-chain by its hash."""
     if not _bc:
         raise HTTPException(status_code=503, detail="Blockchain node not available")
@@ -506,7 +556,7 @@ def verify_transaction(tx_hash: str):
     return result
 
 @app.get("/api/blockchain/status")
-def blockchain_status():
+async def blockchain_status():
     """Return the blockchain connection status and deployed contract addresses."""
     return {
         "connected": _bc.connected if _bc else False,
@@ -524,8 +574,9 @@ def blockchain_status():
 # ============ AUTH ROUTES ============
 
 @app.post("/api/auth/register")
-def register(req: RegisterRequest):
-    if users_col.find_one({"email": req.email}):
+@limiter.limit("5/minute")
+async def register(request: Request, req: RegisterRequest):
+    if await users_col.find_one({"email": req.email}):
         raise HTTPException(status_code=400, detail="Email already registered")
     user_id = str(uuid.uuid4())
     user = {
@@ -539,7 +590,7 @@ def register(req: RegisterRequest):
         "total_retired": 0,
         "created_at": datetime.now(timezone.utc).isoformat()
     }
-    users_col.insert_one(user)
+    await users_col.insert_one(user)
     token = create_token(user_id, "user")
     return {
         "token": token,
@@ -555,8 +606,9 @@ def register(req: RegisterRequest):
     }
 
 @app.post("/api/auth/login")
-def login(req: LoginRequest):
-    user = users_col.find_one({"email": req.email}, {"_id": 0})
+@limiter.limit("10/minute")
+async def login(request: Request, req: LoginRequest):
+    user = await users_col.find_one({"email": req.email}, {"_id": 0})
     if not user or not pwd_context.verify(req.password, user["password"]):
         raise HTTPException(status_code=401, detail="Invalid credentials")
     token = create_token(user["user_id"], user["role"])
@@ -574,7 +626,7 @@ def login(req: LoginRequest):
     }
 
 @app.get("/api/auth/me")
-def get_me(user=Depends(get_current_user)):
+async def get_me(user=Depends(get_current_user)):
     return {
         "user_id": user["user_id"],
         "email": user["email"],
@@ -586,8 +638,8 @@ def get_me(user=Depends(get_current_user)):
     }
 
 @app.post("/api/wallet/connect")
-def connect_wallet(req: WalletConnectRequest, user=Depends(get_current_user)):
-    users_col.update_one(
+async def connect_wallet(req: WalletConnectRequest, user=Depends(get_current_user)):
+    await users_col.update_one(
         {"user_id": user["user_id"]},
         {"$set": {"wallet_address": req.wallet_address}}
     )
@@ -596,9 +648,10 @@ def connect_wallet(req: WalletConnectRequest, user=Depends(get_current_user)):
 # ============ PROOF ROUTES ============
 
 @app.post("/api/proofs/submit")
-def submit_proof(req: ProofSubmitRequest, user=Depends(get_current_user)):
+@limiter.limit("10/minute")
+async def submit_proof(request: Request, req: ProofSubmitRequest, user=Depends(get_current_user)):
     proof_id = str(uuid.uuid4())
-    ai_score, ai_confidence = calculate_carbon_score(req.proof_type, req.quantity_claimed, req.description)
+    ai_score, ai_confidence = await ai_carbon_score(req.proof_type, req.quantity_claimed, req.description, req.evidence_url)
 
     # Attempt on-chain proof submission (evidence_url used as the IPFS/hash reference)
     on_chain_tx, on_chain_proof_id = (None, None)
@@ -629,7 +682,7 @@ def submit_proof(req: ProofSubmitRequest, user=Depends(get_current_user)):
         "created_at": datetime.now(timezone.utc).isoformat(),
         "updated_at": datetime.now(timezone.utc).isoformat()
     }
-    proofs_col.insert_one(proof)
+    await proofs_col.insert_one(proof)
     return {
         "proof_id": proof_id,
         "ai_score": ai_score,
@@ -640,22 +693,22 @@ def submit_proof(req: ProofSubmitRequest, user=Depends(get_current_user)):
     }
 
 @app.get("/api/proofs")
-def get_user_proofs(user=Depends(get_current_user)):
-    proofs = list(proofs_col.find({"user_id": user["user_id"]}, {"_id": 0}))
+async def get_user_proofs(user=Depends(get_current_user)):
+    proofs = await proofs_col.find({"user_id": user["user_id"]}, {"_id": 0}).to_list(length=None)
     return {"proofs": proofs}
 
 @app.get("/api/proofs/all")
-def get_all_proofs(user=Depends(require_admin)):
-    proofs = list(proofs_col.find({}, {"_id": 0}).sort("created_at", -1))
+async def get_all_proofs(user=Depends(require_admin)):
+    proofs = await proofs_col.find({}, {"_id": 0}).sort("created_at", -1).to_list(length=None)
     for p in proofs:
-        owner = users_col.find_one({"user_id": p["user_id"]}, {"_id": 0, "name": 1, "email": 1})
+        owner = await users_col.find_one({"user_id": p["user_id"]}, {"_id": 0, "name": 1, "email": 1})
         p["owner_name"] = owner["name"] if owner else "Unknown"
         p["owner_email"] = owner["email"] if owner else ""
     return {"proofs": proofs}
 
 @app.put("/api/proofs/{proof_id}/verify")
-def verify_proof(proof_id: str, req: VerifyProofRequest, user=Depends(require_admin)):
-    proof = proofs_col.find_one({"proof_id": proof_id}, {"_id": 0})
+async def verify_proof(proof_id: str, req: VerifyProofRequest, user=Depends(require_admin)):
+    proof = await proofs_col.find_one({"proof_id": proof_id}, {"_id": 0})
     if not proof:
         raise HTTPException(status_code=404, detail="Proof not found")
     if proof["status"] != "pending":
@@ -675,7 +728,7 @@ def verify_proof(proof_id: str, req: VerifyProofRequest, user=Depends(require_ad
 
     blockchain_hash = on_chain_tx or generate_blockchain_hash()
 
-    proofs_col.update_one(
+    await proofs_col.update_one(
         {"proof_id": proof_id},
         {"$set": {
             "status": req.status,
@@ -691,7 +744,7 @@ def verify_proof(proof_id: str, req: VerifyProofRequest, user=Depends(require_ad
         mint_tx = blockchain_hash
         on_chain_token_id = None
         if _bc:
-            owner_user = users_col.find_one({"user_id": proof["user_id"]}, {"_id": 0, "wallet_address": 1})
+            owner_user = await users_col.find_one({"user_id": proof["user_id"]}, {"_id": 0, "wallet_address": 1})
             wallet = owner_user.get("wallet_address", "") if owner_user else ""
             if wallet:
                 mint_tx_hash, on_chain_token_id = _bc.mint_token(
@@ -705,7 +758,8 @@ def verify_proof(proof_id: str, req: VerifyProofRequest, user=Depends(require_ad
                 if mint_tx_hash:
                     mint_tx = mint_tx_hash
 
-        tokens_col.insert_one({
+        price_at_mint = await get_market_price()
+        await tokens_col.insert_one({
             "token_id": token_id,
             "proof_id": proof_id,
             "owner_id": proof["user_id"],
@@ -714,14 +768,14 @@ def verify_proof(proof_id: str, req: VerifyProofRequest, user=Depends(require_ad
             "available_quantity": verified_qty,
             "retired_quantity": 0,
             "listed_quantity": 0,
-            "price_at_mint": get_market_price(),
+            "price_at_mint": price_at_mint,
             "blockchain_hash": mint_tx,
             "on_chain_token_id": on_chain_token_id,  # sequential on-chain token ID
             "contract_address": f"0x{''.join(random.choices('0123456789abcdef', k=40))}",
             "status": "active",
             "created_at": datetime.now(timezone.utc).isoformat()
         })
-        users_col.update_one(
+        await users_col.update_one(
             {"user_id": proof["user_id"]},
             {"$inc": {"total_credits": verified_qty}}
         )
@@ -731,19 +785,19 @@ def verify_proof(proof_id: str, req: VerifyProofRequest, user=Depends(require_ad
 # ============ TOKEN ROUTES ============
 
 @app.get("/api/tokens")
-def get_user_tokens(user=Depends(get_current_user)):
-    tokens = list(tokens_col.find({"owner_id": user["user_id"]}, {"_id": 0}))
+async def get_user_tokens(user=Depends(get_current_user)):
+    tokens = await tokens_col.find({"owner_id": user["user_id"]}, {"_id": 0}).to_list(length=None)
     for t in tokens:
-        proof = proofs_col.find_one({"proof_id": t["proof_id"]}, {"_id": 0, "title": 1, "proof_type": 1, "location": 1})
+        proof = await proofs_col.find_one({"proof_id": t["proof_id"]}, {"_id": 0, "title": 1, "proof_type": 1, "location": 1})
         if proof:
             t["proof_title"] = proof.get("title", "")
             t["proof_type"] = proof.get("proof_type", "")
             t["location"] = proof.get("location", "")
-    return {"tokens": tokens, "market_price": get_market_price()}
+    return {"tokens": tokens, "market_price": await get_market_price()}
 
 @app.post("/api/tokens/{token_id}/retire")
-def retire_token(token_id: str, req: RetireRequest, user=Depends(get_current_user)):
-    token = tokens_col.find_one({"token_id": token_id, "owner_id": user["user_id"]}, {"_id": 0})
+async def retire_token(token_id: str, req: RetireRequest, user=Depends(get_current_user)):
+    token = await tokens_col.find_one({"token_id": token_id, "owner_id": user["user_id"]}, {"_id": 0})
     if not token:
         raise HTTPException(status_code=404, detail="Token not found")
     if token["available_quantity"] < req.quantity:
@@ -754,7 +808,7 @@ def retire_token(token_id: str, req: RetireRequest, user=Depends(get_current_use
     on_chain_token_id = token.get("on_chain_token_id")
     on_chain_tx = None
     if _bc and on_chain_token_id is not None:
-        user_data = users_col.find_one({"user_id": user["user_id"]}, {"_id": 0, "name": 1})
+        user_data = await users_col.find_one({"user_id": user["user_id"]}, {"_id": 0, "name": 1})
         beneficiary = (user_data.get("name") or "Anonymous") if user_data else "Anonymous"
         on_chain_tx = _bc.retire_credit(
             token_id=on_chain_token_id,
@@ -763,16 +817,17 @@ def retire_token(token_id: str, req: RetireRequest, user=Depends(get_current_use
         )
 
     blockchain_hash = on_chain_tx or generate_blockchain_hash()
-    tokens_col.update_one(
+    await tokens_col.update_one(
         {"token_id": token_id},
         {"$inc": {"available_quantity": -req.quantity, "retired_quantity": req.quantity}}
     )
-    users_col.update_one(
+    await users_col.update_one(
         {"user_id": user["user_id"]},
         {"$inc": {"total_retired": req.quantity}}
     )
-    transactions_col.insert_one({
-        "tx_id": str(uuid.uuid4()),
+    tx_id = str(uuid.uuid4())
+    await transactions_col.insert_one({
+        "tx_id": tx_id,
         "type": "retire",
         "buyer_id": user["user_id"],
         "seller_id": user["user_id"],
@@ -788,10 +843,10 @@ def retire_token(token_id: str, req: RetireRequest, user=Depends(get_current_use
     impact = get_impact_equivalents(req.quantity)
     cert_id = str(uuid.uuid4())
     serial = f"CC-{random.randint(10000, 99999)}-{random.randint(1000, 9999)}"
-    certificates_col.insert_one({
+    await certificates_col.insert_one({
         "cert_id": cert_id,
         "user_id": user["user_id"],
-        "tx_id": transactions_col.find_one({"blockchain_hash": blockchain_hash}, {"_id": 0, "tx_id": 1})["tx_id"] if transactions_col.find_one({"blockchain_hash": blockchain_hash}) else "",
+        "tx_id": tx_id,
         "quantity": req.quantity,
         "impact": impact,
         "reason": req.reason or "Carbon offset commitment",
@@ -805,24 +860,24 @@ def retire_token(token_id: str, req: RetireRequest, user=Depends(get_current_use
 # ============ MARKETPLACE ROUTES ============
 
 @app.get("/api/marketplace")
-def get_marketplace():
-    listings = list(listings_col.find({"status": "active", "remaining_quantity": {"$gt": 0}}, {"_id": 0}).sort("created_at", -1))
+async def get_marketplace():
+    listings = await listings_col.find({"status": "active", "remaining_quantity": {"$gt": 0}}, {"_id": 0}).sort("created_at", -1).to_list(length=None)
     for l in listings:
-        seller = users_col.find_one({"user_id": l["seller_id"]}, {"_id": 0, "name": 1, "wallet_address": 1})
-        token = tokens_col.find_one({"token_id": l["token_id"]}, {"_id": 0})
+        seller = await users_col.find_one({"user_id": l["seller_id"]}, {"_id": 0, "name": 1, "wallet_address": 1})
+        token = await tokens_col.find_one({"token_id": l["token_id"]}, {"_id": 0})
         proof = None
         if token:
-            proof = proofs_col.find_one({"proof_id": token.get("proof_id")}, {"_id": 0, "proof_type": 1, "title": 1, "location": 1})
+            proof = await proofs_col.find_one({"proof_id": token.get("proof_id")}, {"_id": 0, "proof_type": 1, "title": 1, "location": 1})
         l["seller_name"] = seller["name"] if seller else "Unknown"
         l["seller_wallet"] = seller.get("wallet_address", "") if seller else ""
         l["proof_type"] = proof.get("proof_type", "") if proof else ""
         l["proof_title"] = proof.get("title", "") if proof else ""
         l["location"] = proof.get("location", "") if proof else ""
-    return {"listings": listings, "market_price": get_market_price()}
+    return {"listings": listings, "market_price": await get_market_price()}
 
 @app.post("/api/marketplace/list")
-def create_listing(req: ListingCreateRequest, user=Depends(get_current_user)):
-    token = tokens_col.find_one({"token_id": req.token_id, "owner_id": user["user_id"]}, {"_id": 0})
+async def create_listing(req: ListingCreateRequest, user=Depends(get_current_user)):
+    token = await tokens_col.find_one({"token_id": req.token_id, "owner_id": user["user_id"]}, {"_id": 0})
     if not token:
         raise HTTPException(status_code=404, detail="Token not found")
     if token["available_quantity"] < req.quantity:
@@ -842,7 +897,7 @@ def create_listing(req: ListingCreateRequest, user=Depends(get_current_user)):
         )
 
     blockchain_hash = on_chain_tx or generate_blockchain_hash()
-    listings_col.insert_one({
+    await listings_col.insert_one({
         "listing_id": listing_id,
         "token_id": req.token_id,
         "seller_id": user["user_id"],
@@ -854,15 +909,16 @@ def create_listing(req: ListingCreateRequest, user=Depends(get_current_user)):
         "on_chain_listing_id": on_chain_listing_id,  # sequential on-chain listing ID
         "created_at": datetime.now(timezone.utc).isoformat()
     })
-    tokens_col.update_one(
+    await tokens_col.update_one(
         {"token_id": req.token_id},
         {"$inc": {"available_quantity": -req.quantity, "listed_quantity": req.quantity}}
     )
     return {"listing_id": listing_id, "blockchain_hash": blockchain_hash, "message": "Listing created"}
 
 @app.post("/api/marketplace/{listing_id}/buy")
-def buy_listing(listing_id: str, req: BuyRequest, user=Depends(get_current_user)):
-    listing = listings_col.find_one({"listing_id": listing_id, "status": "active"}, {"_id": 0})
+@limiter.limit("20/minute")
+async def buy_listing(request: Request, listing_id: str, req: BuyRequest, user=Depends(get_current_user)):
+    listing = await listings_col.find_one({"listing_id": listing_id, "status": "active"}, {"_id": 0})
     if not listing:
         raise HTTPException(status_code=404, detail="Listing not found")
     if listing["remaining_quantity"] < req.quantity:
@@ -875,26 +931,25 @@ def buy_listing(listing_id: str, req: BuyRequest, user=Depends(get_current_user)
 
     new_remaining = listing["remaining_quantity"] - req.quantity
     update_status = "active" if new_remaining > 0 else "sold"
-    listings_col.update_one(
+    await listings_col.update_one(
         {"listing_id": listing_id},
         {"$set": {"remaining_quantity": new_remaining, "status": update_status}}
     )
 
-    existing_token = tokens_col.find_one(
-        {"proof_id": tokens_col.find_one({"token_id": listing["token_id"]}, {"_id": 0})["proof_id"],
-         "owner_id": user["user_id"]},
+    seller_token = await tokens_col.find_one({"token_id": listing["token_id"]}, {"_id": 0})
+    existing_token = await tokens_col.find_one(
+        {"proof_id": seller_token["proof_id"], "owner_id": user["user_id"]},
         {"_id": 0}
     )
 
     if existing_token:
-        tokens_col.update_one(
+        await tokens_col.update_one(
             {"token_id": existing_token["token_id"]},
             {"$inc": {"quantity": req.quantity, "available_quantity": req.quantity}}
         )
     else:
-        seller_token = tokens_col.find_one({"token_id": listing["token_id"]}, {"_id": 0})
         new_token_id = str(uuid.uuid4())
-        tokens_col.insert_one({
+        await tokens_col.insert_one({
             "token_id": new_token_id,
             "proof_id": seller_token["proof_id"],
             "owner_id": user["user_id"],
@@ -910,15 +965,15 @@ def buy_listing(listing_id: str, req: BuyRequest, user=Depends(get_current_user)
             "created_at": datetime.now(timezone.utc).isoformat()
         })
 
-    tokens_col.update_one(
+    await tokens_col.update_one(
         {"token_id": listing["token_id"]},
         {"$inc": {"listed_quantity": -req.quantity, "quantity": -req.quantity}}
     )
 
-    users_col.update_one({"user_id": user["user_id"]}, {"$inc": {"total_credits": req.quantity}})
-    users_col.update_one({"user_id": listing["seller_id"]}, {"$inc": {"total_credits": -req.quantity}})
+    await users_col.update_one({"user_id": user["user_id"]}, {"$inc": {"total_credits": req.quantity}})
+    await users_col.update_one({"user_id": listing["seller_id"]}, {"$inc": {"total_credits": -req.quantity}})
 
-    transactions_col.insert_one({
+    await transactions_col.insert_one({
         "tx_id": str(uuid.uuid4()),
         "type": "buy",
         "buyer_id": user["user_id"],
@@ -937,24 +992,25 @@ def buy_listing(listing_id: str, req: BuyRequest, user=Depends(get_current_user)
 # ============ DASHBOARD ============
 
 @app.get("/api/dashboard")
-def get_dashboard(user=Depends(get_current_user)):
-    user_data = users_col.find_one({"user_id": user["user_id"]}, {"_id": 0})
-    tokens = list(tokens_col.find({"owner_id": user["user_id"]}, {"_id": 0}))
-    recent_txns = list(transactions_col.find(
+async def get_dashboard(user=Depends(get_current_user)):
+    user_data = await users_col.find_one({"user_id": user["user_id"]}, {"_id": 0})
+    tokens = await tokens_col.find({"owner_id": user["user_id"]}, {"_id": 0}).to_list(length=None)
+    recent_txns = await transactions_col.find(
         {"$or": [{"buyer_id": user["user_id"]}, {"seller_id": user["user_id"]}]},
         {"_id": 0}
-    ).sort("created_at", -1).limit(10))
+    ).sort("created_at", -1).limit(10).to_list(length=10)
 
-    total_value = sum(t["available_quantity"] * get_market_price() for t in tokens)
-    proofs_count = proofs_col.count_documents({"user_id": user["user_id"]})
-    pending_proofs = proofs_col.count_documents({"user_id": user["user_id"], "status": "pending"})
+    market_price = await get_market_price()
+    total_value = sum(t["available_quantity"] * market_price for t in tokens)
+    proofs_count = await proofs_col.count_documents({"user_id": user["user_id"]})
+    pending_proofs = await proofs_col.count_documents({"user_id": user["user_id"], "status": "pending"})
 
     return {
         "portfolio": {
             "total_credits": user_data.get("total_credits", 0),
             "total_retired": user_data.get("total_retired", 0),
             "total_value": round(total_value, 2),
-            "market_price": get_market_price(),
+            "market_price": market_price,
             "tokens_count": len(tokens),
             "proofs_count": proofs_count,
             "pending_proofs": pending_proofs,
@@ -964,19 +1020,19 @@ def get_dashboard(user=Depends(get_current_user)):
     }
 
 @app.get("/api/dashboard/market-trends")
-def get_market_trends():
-    data = list(market_data_col.find({}, {"_id": 0}).sort("timestamp", 1))
-    recent_txns = list(transactions_col.find(
+async def get_market_trends():
+    data = await market_data_col.find({}, {"_id": 0}).sort("timestamp", 1).to_list(length=None)
+    recent_txns = await transactions_col.find(
         {"type": {"$in": ["buy", "sell"]}},
         {"_id": 0}
-    ).sort("created_at", -1).limit(20))
+    ).sort("created_at", -1).limit(20).to_list(length=20)
 
     total_volume = sum(t.get("price", 0) for t in recent_txns)
     total_credits_traded = sum(t.get("quantity", 0) for t in recent_txns)
 
     return {
         "price_history": data[-90:],
-        "current_price": get_market_price(),
+        "current_price": await get_market_price(),
         "total_volume_24h": round(total_volume, 2),
         "total_credits_traded": round(total_credits_traded, 4),
         "recent_trades": recent_txns[:10],
@@ -985,33 +1041,33 @@ def get_market_trends():
 # ============ LEADERBOARD ============
 
 @app.get("/api/leaderboard")
-def get_leaderboard():
-    users = list(users_col.find({"role": "user"}, {"_id": 0, "password": 0}).sort("total_credits", -1).limit(50))
+async def get_leaderboard():
+    users = await users_col.find({"role": "user"}, {"_id": 0, "password": 0}).sort("total_credits", -1).limit(50).to_list(length=50)
     for i, u in enumerate(users):
         u["rank"] = i + 1
-        u["proofs_submitted"] = proofs_col.count_documents({"user_id": u["user_id"]})
-        u["proofs_approved"] = proofs_col.count_documents({"user_id": u["user_id"], "status": "approved"})
+        u["proofs_submitted"] = await proofs_col.count_documents({"user_id": u["user_id"]})
+        u["proofs_approved"] = await proofs_col.count_documents({"user_id": u["user_id"], "status": "approved"})
     return {"leaderboard": users}
 
 # ============ ADMIN ============
 
 @app.get("/api/admin/stats")
-def get_admin_stats(user=Depends(require_admin)):
-    total_users = users_col.count_documents({"role": "user"})
-    total_proofs = proofs_col.count_documents({})
-    pending_proofs = proofs_col.count_documents({"status": "pending"})
-    approved_proofs = proofs_col.count_documents({"status": "approved"})
-    rejected_proofs = proofs_col.count_documents({"status": "rejected"})
-    total_tokens = tokens_col.count_documents({})
-    active_listings = listings_col.count_documents({"status": "active"})
-    total_transactions = transactions_col.count_documents({})
+async def get_admin_stats(user=Depends(require_admin)):
+    total_users = await users_col.count_documents({"role": "user"})
+    total_proofs = await proofs_col.count_documents({})
+    pending_proofs = await proofs_col.count_documents({"status": "pending"})
+    approved_proofs = await proofs_col.count_documents({"status": "approved"})
+    rejected_proofs = await proofs_col.count_documents({"status": "rejected"})
+    total_tokens = await tokens_col.count_documents({})
+    active_listings = await listings_col.count_documents({"status": "active"})
+    total_transactions = await transactions_col.count_documents({})
 
     pipeline = [{"$group": {"_id": None, "total": {"$sum": "$quantity"}}}]
-    total_credits = list(tokens_col.aggregate(pipeline))
+    total_credits = await tokens_col.aggregate(pipeline).to_list(length=None)
     credits_sum = total_credits[0]["total"] if total_credits else 0
 
     pipeline_retired = [{"$group": {"_id": None, "total": {"$sum": "$retired_quantity"}}}]
-    retired_sum_result = list(tokens_col.aggregate(pipeline_retired))
+    retired_sum_result = await tokens_col.aggregate(pipeline_retired).to_list(length=None)
     retired_sum = retired_sum_result[0]["total"] if retired_sum_result else 0
 
     return {
@@ -1025,14 +1081,14 @@ def get_admin_stats(user=Depends(require_admin)):
         "total_transactions": total_transactions,
         "total_credits_minted": round(credits_sum, 4),
         "total_credits_retired": round(retired_sum, 4),
-        "market_price": get_market_price(),
+        "market_price": await get_market_price(),
     }
 
 @app.get("/api/admin/pending")
-def get_pending_proofs(user=Depends(require_admin)):
-    proofs = list(proofs_col.find({"status": "pending"}, {"_id": 0}).sort("created_at", -1))
+async def get_pending_proofs(user=Depends(require_admin)):
+    proofs = await proofs_col.find({"status": "pending"}, {"_id": 0}).sort("created_at", -1).to_list(length=None)
     for p in proofs:
-        owner = users_col.find_one({"user_id": p["user_id"]}, {"_id": 0, "name": 1, "email": 1})
+        owner = await users_col.find_one({"user_id": p["user_id"]}, {"_id": 0, "name": 1, "email": 1})
         p["owner_name"] = owner["name"] if owner else "Unknown"
         p["owner_email"] = owner["email"] if owner else ""
     return {"proofs": proofs}
@@ -1040,7 +1096,7 @@ def get_pending_proofs(user=Depends(require_admin)):
 # ============ EXPLORE / BROWSE (OpenSea-style) ============
 
 @app.get("/api/explore")
-def explore_tokens(
+async def explore_tokens(
     collection: Optional[str] = None,
     proof_type: Optional[str] = None,
     sort_by: Optional[str] = "recent",
@@ -1055,12 +1111,12 @@ def explore_tokens(
     if rarity:
         query["rarity"] = rarity
 
-    tokens = list(tokens_col.find(query, {"_id": 0}))
+    tokens = await tokens_col.find(query, {"_id": 0}).to_list(length=None)
 
     for t in tokens:
-        proof = proofs_col.find_one({"proof_id": t.get("proof_id")}, {"_id": 0})
-        owner = users_col.find_one({"user_id": t["owner_id"]}, {"_id": 0, "name": 1, "wallet_address": 1})
-        listing = listings_col.find_one({"token_id": t["token_id"], "status": "active", "remaining_quantity": {"$gt": 0}}, {"_id": 0})
+        proof = await proofs_col.find_one({"proof_id": t.get("proof_id")}, {"_id": 0})
+        owner = await users_col.find_one({"user_id": t["owner_id"]}, {"_id": 0, "name": 1, "wallet_address": 1})
+        listing = await listings_col.find_one({"token_id": t["token_id"], "status": "active", "remaining_quantity": {"$gt": 0}}, {"_id": 0})
 
         t["proof_title"] = proof.get("title", "") if proof else ""
         t["proof_type"] = proof.get("proof_type", "") if proof else ""
@@ -1100,52 +1156,52 @@ def explore_tokens(
     else:
         tokens.sort(key=lambda x: x.get("created_at", ""), reverse=True)
 
-    collections = list(tokens_col.aggregate([
+    collections = await tokens_col.aggregate([
         {"$match": {"status": "active"}},
         {"$group": {"_id": "$collection", "count": {"$sum": 1}}},
         {"$sort": {"count": -1}}
-    ]))
+    ]).to_list(length=None)
     coll_list = [{"name": c["_id"], "count": c["count"]} for c in collections if c["_id"]]
 
     return {
         "tokens": tokens,
         "total": len(tokens),
         "collections": coll_list,
-        "market_price": get_market_price(),
+        "market_price": await get_market_price(),
     }
 
 # ============ TOKEN DETAIL (OpenSea-style) ============
 
 @app.get("/api/tokens/{token_id}/detail")
-def get_token_detail(token_id: str):
-    token = tokens_col.find_one({"token_id": token_id}, {"_id": 0})
+async def get_token_detail(token_id: str):
+    token = await tokens_col.find_one({"token_id": token_id}, {"_id": 0})
     if not token:
         raise HTTPException(status_code=404, detail="Token not found")
 
-    tokens_col.update_one({"token_id": token_id}, {"$inc": {"views": 1}})
+    await tokens_col.update_one({"token_id": token_id}, {"$inc": {"views": 1}})
 
-    proof = proofs_col.find_one({"proof_id": token.get("proof_id")}, {"_id": 0})
-    owner = users_col.find_one({"user_id": token["owner_id"]}, {"_id": 0, "name": 1, "wallet_address": 1, "user_id": 1})
-    original_owner = users_col.find_one({"user_id": token.get("original_owner_id")}, {"_id": 0, "name": 1, "wallet_address": 1, "user_id": 1})
-    listing = listings_col.find_one({"token_id": token_id, "status": "active", "remaining_quantity": {"$gt": 0}}, {"_id": 0})
+    proof = await proofs_col.find_one({"proof_id": token.get("proof_id")}, {"_id": 0})
+    owner = await users_col.find_one({"user_id": token["owner_id"]}, {"_id": 0, "name": 1, "wallet_address": 1, "user_id": 1})
+    original_owner = await users_col.find_one({"user_id": token.get("original_owner_id")}, {"_id": 0, "name": 1, "wallet_address": 1, "user_id": 1})
+    listing = await listings_col.find_one({"token_id": token_id, "status": "active", "remaining_quantity": {"$gt": 0}}, {"_id": 0})
 
-    tx_history = list(transactions_col.find(
+    tx_history = await transactions_col.find(
         {"$or": [{"token_id": token_id}, {"listing_id": {"$exists": True}}]},
         {"_id": 0}
-    ).sort("created_at", -1).limit(20))
+    ).sort("created_at", -1).limit(20).to_list(length=20)
     for tx in tx_history:
-        b = users_col.find_one({"user_id": tx.get("buyer_id")}, {"_id": 0, "name": 1})
-        s = users_col.find_one({"user_id": tx.get("seller_id")}, {"_id": 0, "name": 1})
+        b = await users_col.find_one({"user_id": tx.get("buyer_id")}, {"_id": 0, "name": 1})
+        s = await users_col.find_one({"user_id": tx.get("seller_id")}, {"_id": 0, "name": 1})
         tx["buyer_name"] = b["name"] if b else "Unknown"
         tx["seller_name"] = s["name"] if s else "Unknown"
 
-    token_offers = list(offers_col.find({"token_id": token_id}, {"_id": 0}).sort("created_at", -1))
+    token_offers = await offers_col.find({"token_id": token_id}, {"_id": 0}).sort("created_at", -1).to_list(length=None)
     for o in token_offers:
-        off = users_col.find_one({"user_id": o["offerer_id"]}, {"_id": 0, "name": 1, "wallet_address": 1})
+        off = await users_col.find_one({"user_id": o["offerer_id"]}, {"_id": 0, "name": 1, "wallet_address": 1})
         o["offerer_name"] = off["name"] if off else "Unknown"
         o["offerer_wallet"] = off.get("wallet_address", "") if off else ""
 
-    fav_count = favorites_col.count_documents({"token_id": token_id})
+    fav_count = await favorites_col.count_documents({"token_id": token_id})
 
     if not token.get("image_url"):
         pt = proof.get("proof_type", "") if proof else ""
@@ -1166,21 +1222,21 @@ def get_token_detail(token_id: str):
         "offers": token_offers,
         "transaction_history": tx_history,
         "favorites_count": fav_count,
-        "market_price": get_market_price(),
+        "market_price": await get_market_price(),
     }
 
 # ============ OFFERS ============
 
 @app.post("/api/tokens/{token_id}/offer")
-def make_offer(token_id: str, req: MakeOfferRequest, user=Depends(get_current_user)):
-    token = tokens_col.find_one({"token_id": token_id}, {"_id": 0})
+async def make_offer(token_id: str, req: MakeOfferRequest, user=Depends(get_current_user)):
+    token = await tokens_col.find_one({"token_id": token_id}, {"_id": 0})
     if not token:
         raise HTTPException(status_code=404, detail="Token not found")
     if token["owner_id"] == user["user_id"]:
         raise HTTPException(status_code=400, detail="Cannot make offer on your own token")
 
     offer_id = str(uuid.uuid4())
-    offers_col.insert_one({
+    await offers_col.insert_one({
         "offer_id": offer_id,
         "token_id": token_id,
         "offerer_id": user["user_id"],
@@ -1192,9 +1248,9 @@ def make_offer(token_id: str, req: MakeOfferRequest, user=Depends(get_current_us
         "created_at": datetime.now(timezone.utc).isoformat(),
     })
 
-    offerer = users_col.find_one({"user_id": user["user_id"]}, {"_id": 0, "name": 1})
-    owner = users_col.find_one({"user_id": token["owner_id"]}, {"_id": 0, "name": 1})
-    activities_col.insert_one({
+    offerer = await users_col.find_one({"user_id": user["user_id"]}, {"_id": 0, "name": 1})
+    owner = await users_col.find_one({"user_id": token["owner_id"]}, {"_id": 0, "name": 1})
+    await activities_col.insert_one({
         "activity_id": str(uuid.uuid4()),
         "type": "offer",
         "from_user": offerer["name"] if offerer else "Unknown",
@@ -1210,37 +1266,37 @@ def make_offer(token_id: str, req: MakeOfferRequest, user=Depends(get_current_us
     return {"offer_id": offer_id, "message": "Offer submitted"}
 
 @app.get("/api/offers/received")
-def get_received_offers(user=Depends(get_current_user)):
-    offers = list(offers_col.find({"owner_id": user["user_id"]}, {"_id": 0}).sort("created_at", -1))
+async def get_received_offers(user=Depends(get_current_user)):
+    offers = await offers_col.find({"owner_id": user["user_id"]}, {"_id": 0}).sort("created_at", -1).to_list(length=None)
     for o in offers:
-        off = users_col.find_one({"user_id": o["offerer_id"]}, {"_id": 0, "name": 1})
-        token = tokens_col.find_one({"token_id": o["token_id"]}, {"_id": 0})
-        proof = proofs_col.find_one({"proof_id": token.get("proof_id")}, {"_id": 0, "title": 1}) if token else None
+        off = await users_col.find_one({"user_id": o["offerer_id"]}, {"_id": 0, "name": 1})
+        token = await tokens_col.find_one({"token_id": o["token_id"]}, {"_id": 0})
+        proof = await proofs_col.find_one({"proof_id": token.get("proof_id")}, {"_id": 0, "title": 1}) if token else None
         o["offerer_name"] = off["name"] if off else "Unknown"
         o["token_title"] = proof["title"] if proof else "Carbon Credit"
     return {"offers": offers}
 
 @app.put("/api/offers/{offer_id}/action")
-def offer_action(offer_id: str, req: OfferActionRequest, user=Depends(get_current_user)):
-    offer = offers_col.find_one({"offer_id": offer_id, "owner_id": user["user_id"]}, {"_id": 0})
+async def offer_action(offer_id: str, req: OfferActionRequest, user=Depends(get_current_user)):
+    offer = await offers_col.find_one({"offer_id": offer_id, "owner_id": user["user_id"]}, {"_id": 0})
     if not offer:
         raise HTTPException(status_code=404, detail="Offer not found")
     if offer["status"] != "pending":
         raise HTTPException(status_code=400, detail="Offer already processed")
 
     if req.action == "accept":
-        token = tokens_col.find_one({"token_id": offer["token_id"]}, {"_id": 0})
+        token = await tokens_col.find_one({"token_id": offer["token_id"]}, {"_id": 0})
         if not token or token["available_quantity"] <= 0:
             raise HTTPException(status_code=400, detail="No available quantity to transfer")
 
         transfer_qty = min(token["available_quantity"], 1.0)
         blockchain_hash = generate_blockchain_hash()
 
-        existing = tokens_col.find_one({"proof_id": token["proof_id"], "owner_id": offer["offerer_id"]}, {"_id": 0})
+        existing = await tokens_col.find_one({"proof_id": token["proof_id"], "owner_id": offer["offerer_id"]}, {"_id": 0})
         if existing:
-            tokens_col.update_one({"token_id": existing["token_id"]}, {"$inc": {"quantity": transfer_qty, "available_quantity": transfer_qty}})
+            await tokens_col.update_one({"token_id": existing["token_id"]}, {"$inc": {"quantity": transfer_qty, "available_quantity": transfer_qty}})
         else:
-            tokens_col.insert_one({
+            await tokens_col.insert_one({
                 "token_id": str(uuid.uuid4()),
                 "proof_id": token["proof_id"],
                 "owner_id": offer["offerer_id"],
@@ -1261,11 +1317,11 @@ def offer_action(offer_id: str, req: OfferActionRequest, user=Depends(get_curren
                 "created_at": datetime.now(timezone.utc).isoformat(),
             })
 
-        tokens_col.update_one({"token_id": offer["token_id"]}, {"$inc": {"available_quantity": -transfer_qty, "quantity": -transfer_qty}})
-        users_col.update_one({"user_id": offer["offerer_id"]}, {"$inc": {"total_credits": transfer_qty}})
-        users_col.update_one({"user_id": user["user_id"]}, {"$inc": {"total_credits": -transfer_qty}})
+        await tokens_col.update_one({"token_id": offer["token_id"]}, {"$inc": {"available_quantity": -transfer_qty, "quantity": -transfer_qty}})
+        await users_col.update_one({"user_id": offer["offerer_id"]}, {"$inc": {"total_credits": transfer_qty}})
+        await users_col.update_one({"user_id": user["user_id"]}, {"$inc": {"total_credits": -transfer_qty}})
 
-        transactions_col.insert_one({
+        await transactions_col.insert_one({
             "tx_id": str(uuid.uuid4()),
             "type": "buy",
             "buyer_id": offer["offerer_id"],
@@ -1278,8 +1334,8 @@ def offer_action(offer_id: str, req: OfferActionRequest, user=Depends(get_curren
             "created_at": datetime.now(timezone.utc).isoformat(),
         })
 
-        offerer = users_col.find_one({"user_id": offer["offerer_id"]}, {"_id": 0, "name": 1})
-        activities_col.insert_one({
+        offerer = await users_col.find_one({"user_id": offer["offerer_id"]}, {"_id": 0, "name": 1})
+        await activities_col.insert_one({
             "activity_id": str(uuid.uuid4()),
             "type": "sale",
             "from_user": user["name"],
@@ -1293,32 +1349,32 @@ def offer_action(offer_id: str, req: OfferActionRequest, user=Depends(get_curren
             "created_at": datetime.now(timezone.utc).isoformat(),
         })
 
-    offers_col.update_one({"offer_id": offer_id}, {"$set": {"status": "accepted" if req.action == "accept" else "rejected"}})
+    await offers_col.update_one({"offer_id": offer_id}, {"$set": {"status": "accepted" if req.action == "accept" else "rejected"}})
     return {"message": f"Offer {req.action}ed"}
 
 # ============ FAVORITES ============
 
 @app.post("/api/tokens/{token_id}/favorite")
-def toggle_favorite(token_id: str, user=Depends(get_current_user)):
-    existing = favorites_col.find_one({"user_id": user["user_id"], "token_id": token_id})
+async def toggle_favorite(token_id: str, user=Depends(get_current_user)):
+    existing = await favorites_col.find_one({"user_id": user["user_id"], "token_id": token_id})
     if existing:
-        favorites_col.delete_one({"user_id": user["user_id"], "token_id": token_id})
-        tokens_col.update_one({"token_id": token_id}, {"$inc": {"favorites_count": -1}})
+        await favorites_col.delete_one({"user_id": user["user_id"], "token_id": token_id})
+        await tokens_col.update_one({"token_id": token_id}, {"$inc": {"favorites_count": -1}})
         return {"favorited": False}
     else:
-        favorites_col.insert_one({"user_id": user["user_id"], "token_id": token_id, "created_at": datetime.now(timezone.utc).isoformat()})
-        tokens_col.update_one({"token_id": token_id}, {"$inc": {"favorites_count": 1}})
+        await favorites_col.insert_one({"user_id": user["user_id"], "token_id": token_id, "created_at": datetime.now(timezone.utc).isoformat()})
+        await tokens_col.update_one({"token_id": token_id}, {"$inc": {"favorites_count": 1}})
         return {"favorited": True}
 
 @app.get("/api/favorites")
-def get_favorites(user=Depends(get_current_user)):
-    favs = list(favorites_col.find({"user_id": user["user_id"]}, {"_id": 0}))
+async def get_favorites(user=Depends(get_current_user)):
+    favs = await favorites_col.find({"user_id": user["user_id"]}, {"_id": 0}).to_list(length=None)
     token_ids = [f["token_id"] for f in favs]
-    tokens = list(tokens_col.find({"token_id": {"$in": token_ids}}, {"_id": 0}))
+    tokens = await tokens_col.find({"token_id": {"$in": token_ids}}, {"_id": 0}).to_list(length=None)
     for t in tokens:
-        proof = proofs_col.find_one({"proof_id": t.get("proof_id")}, {"_id": 0, "title": 1, "proof_type": 1, "location": 1})
-        owner = users_col.find_one({"user_id": t["owner_id"]}, {"_id": 0, "name": 1})
-        listing = listings_col.find_one({"token_id": t["token_id"], "status": "active"}, {"_id": 0})
+        proof = await proofs_col.find_one({"proof_id": t.get("proof_id")}, {"_id": 0, "title": 1, "proof_type": 1, "location": 1})
+        owner = await users_col.find_one({"user_id": t["owner_id"]}, {"_id": 0, "name": 1})
+        listing = await listings_col.find_one({"token_id": t["token_id"], "status": "active"}, {"_id": 0})
         t["proof_title"] = proof.get("title", "") if proof else ""
         t["proof_type"] = proof.get("proof_type", "") if proof else ""
         t["location"] = proof.get("location", "") if proof else ""
@@ -1330,21 +1386,21 @@ def get_favorites(user=Depends(get_current_user)):
 # ============ ACTIVITY FEED ============
 
 @app.get("/api/activity")
-def get_activity():
-    activities = list(activities_col.find({}, {"_id": 0}).sort("created_at", -1).limit(50))
+async def get_activity():
+    activities = await activities_col.find({}, {"_id": 0}).sort("created_at", -1).limit(50).to_list(length=50)
     return {"activities": activities}
 
 # ============ USER PROFILE (Public) ============
 
 @app.get("/api/users/{user_id}/profile")
-def get_user_profile(user_id: str):
-    u = users_col.find_one({"user_id": user_id}, {"_id": 0, "password": 0})
+async def get_user_profile(user_id: str):
+    u = await users_col.find_one({"user_id": user_id}, {"_id": 0, "password": 0})
     if not u:
         raise HTTPException(status_code=404, detail="User not found")
-    tokens = list(tokens_col.find({"owner_id": user_id}, {"_id": 0}))
+    tokens = await tokens_col.find({"owner_id": user_id}, {"_id": 0}).to_list(length=None)
     for t in tokens:
-        proof = proofs_col.find_one({"proof_id": t.get("proof_id")}, {"_id": 0, "title": 1, "proof_type": 1, "location": 1})
-        listing = listings_col.find_one({"token_id": t["token_id"], "status": "active"}, {"_id": 0})
+        proof = await proofs_col.find_one({"proof_id": t.get("proof_id")}, {"_id": 0, "title": 1, "proof_type": 1, "location": 1})
+        listing = await listings_col.find_one({"token_id": t["token_id"], "status": "active"}, {"_id": 0})
         t["proof_title"] = proof.get("title", "") if proof else ""
         t["proof_type"] = proof.get("proof_type", "") if proof else ""
         t["location"] = proof.get("location", "") if proof else ""
@@ -1359,7 +1415,7 @@ def get_user_profile(user_id: str):
             }
             t["image_url"] = type_images.get(t.get("proof_type"), "")
 
-    proofs_count = proofs_col.count_documents({"user_id": user_id, "status": "approved"})
+    proofs_count = await proofs_col.count_documents({"user_id": user_id, "status": "approved"})
     return {
         "user": {
             "user_id": u["user_id"],
@@ -1371,13 +1427,13 @@ def get_user_profile(user_id: str):
             "proofs_count": proofs_count,
         },
         "tokens": tokens,
-        "market_price": get_market_price(),
+        "market_price": await get_market_price(),
     }
 
 # ============ COLLECTIONS ============
 
 @app.get("/api/collections")
-def get_collections():
+async def get_collections():
     pipeline = [
         {"$match": {"status": "active"}},
         {"$group": {
@@ -1388,14 +1444,14 @@ def get_collections():
         }},
         {"$sort": {"count": -1}},
     ]
-    collections = list(tokens_col.aggregate(pipeline))
+    collections = await tokens_col.aggregate(pipeline).to_list(length=None)
     result = []
     for c in collections:
         if c["_id"]:
-            floor_token = tokens_col.find_one({"collection": c["_id"], "status": "active"}, {"_id": 0, "token_id": 1})
+            floor_token = await tokens_col.find_one({"collection": c["_id"], "status": "active"}, {"_id": 0, "token_id": 1})
             floor_listing = None
             if floor_token:
-                floor_listing = listings_col.find_one(
+                floor_listing = await listings_col.find_one(
                     {"token_id": floor_token["token_id"], "status": "active"},
                     {"_id": 0, "price_per_unit": 1}
                 )
@@ -1412,8 +1468,8 @@ def get_collections():
 # ============ GREEN SCORE & REPUTATION ============
 
 @app.get("/api/green-score/me")
-def get_my_green_score(user=Depends(get_current_user)):
-    score, breakdown = calculate_green_score(user["user_id"])
+async def get_my_green_score(user=Depends(get_current_user)):
+    score, breakdown = await calculate_green_score(user["user_id"])
     total_retired = user.get("total_retired", 0)
     impact = get_impact_equivalents(total_retired)
 
@@ -1437,9 +1493,9 @@ def get_my_green_score(user=Depends(get_current_user)):
     }
 
 @app.get("/api/green-score/{user_id}")
-def get_green_score(user_id: str):
-    score, breakdown = calculate_green_score(user_id)
-    u = users_col.find_one({"user_id": user_id}, {"_id": 0})
+async def get_green_score(user_id: str):
+    score, breakdown = await calculate_green_score(user_id)
+    u = await users_col.find_one({"user_id": user_id}, {"_id": 0})
     if not u:
         raise HTTPException(status_code=404, detail="User not found")
 
@@ -1468,7 +1524,7 @@ def get_green_score(user_id: str):
 # ============ CARBON FOOTPRINT CALCULATOR ============
 
 @app.post("/api/calculator/footprint")
-def calculate_footprint(req: FootprintRequest):
+async def calculate_footprint(req: FootprintRequest):
     electricity_co2 = req.electricity_kwh * 0.000417 * 12  # tonnes/year (US avg)
     car_co2 = req.car_miles * 0.000404 * 52                # tonnes/year
     flight_co2 = req.flights_hours * 0.255                   # tonnes/year
@@ -1478,7 +1534,7 @@ def calculate_footprint(req: FootprintRequest):
     total = electricity_co2 + car_co2 + flight_co2 + food_co2 + base_co2
     total = round(total, 2)
 
-    market_price = get_market_price()
+    market_price = await get_market_price()
     offset_cost = round(total * market_price, 2)
     impact = get_impact_equivalents(total)
 
@@ -1506,8 +1562,8 @@ def calculate_footprint(req: FootprintRequest):
 # ============ ACHIEVEMENT BADGES ============
 
 @app.get("/api/badges/me")
-def get_my_badges(user=Depends(get_current_user)):
-    earned = list(badges_col.find({"user_id": user["user_id"]}, {"_id": 0}))
+async def get_my_badges(user=Depends(get_current_user)):
+    earned = await badges_col.find({"user_id": user["user_id"]}, {"_id": 0}).to_list(length=None)
     earned_ids = {b["badge_id"] for b in earned}
 
     # Check for new badges
@@ -1515,7 +1571,7 @@ def get_my_badges(user=Depends(get_current_user)):
     for badge_def in BADGE_DEFINITIONS:
         if badge_def["id"] not in earned_ids:
             try:
-                if badge_def["condition"](user["user_id"]):
+                if await check_badge_condition(badge_def["id"], user["user_id"]):
                     new_badge = {
                         "user_id": user["user_id"],
                         "badge_id": badge_def["id"],
@@ -1524,8 +1580,8 @@ def get_my_badges(user=Depends(get_current_user)):
                         "icon": badge_def["icon"],
                         "earned_at": datetime.now(timezone.utc).isoformat(),
                     }
-                    badges_col.insert_one(new_badge)
-                    del new_badge["_id"]
+                    await badges_col.insert_one(new_badge)
+                    new_badge.pop("_id", None)
                     earned.append(new_badge)
                     newly_earned.append(badge_def["name"])
             except Exception:
@@ -1547,8 +1603,8 @@ def get_my_badges(user=Depends(get_current_user)):
     return {"badges": all_badges, "total_earned": sum(1 for b in all_badges if b["earned"]), "newly_earned": newly_earned}
 
 @app.get("/api/badges/{user_id}")
-def get_user_badges(user_id: str):
-    earned = list(badges_col.find({"user_id": user_id}, {"_id": 0}))
+async def get_user_badges(user_id: str):
+    earned = await badges_col.find({"user_id": user_id}, {"_id": 0}).to_list(length=None)
     earned_ids = {b["badge_id"] for b in earned}
     all_badges = []
     for badge_def in BADGE_DEFINITIONS:
@@ -1567,8 +1623,8 @@ def get_user_badges(user_id: str):
 # ============ STAKING / GREEN REWARDS ============
 
 @app.post("/api/staking/stake")
-def stake_credits(req: StakeRequest, user=Depends(get_current_user)):
-    token = tokens_col.find_one({"token_id": req.token_id, "owner_id": user["user_id"]}, {"_id": 0})
+async def stake_credits(req: StakeRequest, user=Depends(get_current_user)):
+    token = await tokens_col.find_one({"token_id": req.token_id, "owner_id": user["user_id"]}, {"_id": 0})
     if not token:
         raise HTTPException(status_code=404, detail="Token not found")
     if token["available_quantity"] < req.quantity:
@@ -1576,7 +1632,7 @@ def stake_credits(req: StakeRequest, user=Depends(get_current_user)):
 
     stake_id = str(uuid.uuid4())
     now_ts = datetime.now(timezone.utc).isoformat()
-    stakes_col.insert_one({
+    await stakes_col.insert_one({
         "stake_id": stake_id,
         "user_id": user["user_id"],
         "token_id": req.token_id,
@@ -1587,13 +1643,13 @@ def stake_credits(req: StakeRequest, user=Depends(get_current_user)):
         "started_at": now_ts,
         "created_at": now_ts,
     })
-    tokens_col.update_one({"token_id": req.token_id}, {"$inc": {"available_quantity": -req.quantity}})
+    await tokens_col.update_one({"token_id": req.token_id}, {"$inc": {"available_quantity": -req.quantity}})
 
     return {"stake_id": stake_id, "message": "Credits staked successfully", "apy": 5.0}
 
 @app.post("/api/staking/unstake")
-def unstake_credits(req: UnstakeRequest, user=Depends(get_current_user)):
-    stake = stakes_col.find_one({"stake_id": req.stake_id, "user_id": user["user_id"], "status": "active"}, {"_id": 0})
+async def unstake_credits(req: UnstakeRequest, user=Depends(get_current_user)):
+    stake = await stakes_col.find_one({"stake_id": req.stake_id, "user_id": user["user_id"], "status": "active"}, {"_id": 0})
     if not stake:
         raise HTTPException(status_code=404, detail="Active stake not found")
 
@@ -1605,25 +1661,25 @@ def unstake_credits(req: UnstakeRequest, user=Depends(get_current_user)):
     days_staked = max(1, (datetime.now(timezone.utc) - started).days)
     reward = round(stake["quantity"] * (stake["apy"] / 100) * (days_staked / 365), 6)
 
-    stakes_col.update_one(
+    await stakes_col.update_one(
         {"stake_id": req.stake_id},
         {"$set": {"status": "completed", "rewards_earned": reward, "completed_at": datetime.now(timezone.utc).isoformat()}}
     )
 
-    tokens_col.update_one(
+    await tokens_col.update_one(
         {"token_id": stake["token_id"]},
         {"$inc": {"available_quantity": stake["quantity"] + reward, "quantity": reward}}
     )
-    users_col.update_one({"user_id": user["user_id"]}, {"$inc": {"total_credits": reward}})
+    await users_col.update_one({"user_id": user["user_id"]}, {"$inc": {"total_credits": reward}})
 
     return {"message": "Unstaked successfully", "quantity_returned": stake["quantity"], "rewards_earned": reward, "days_staked": days_staked}
 
 @app.get("/api/staking/me")
-def get_my_stakes(user=Depends(get_current_user)):
-    stakes = list(stakes_col.find({"user_id": user["user_id"]}, {"_id": 0}).sort("created_at", -1))
+async def get_my_stakes(user=Depends(get_current_user)):
+    stakes = await stakes_col.find({"user_id": user["user_id"]}, {"_id": 0}).sort("created_at", -1).to_list(length=None)
     for s in stakes:
-        token = tokens_col.find_one({"token_id": s["token_id"]}, {"_id": 0})
-        proof = proofs_col.find_one({"proof_id": token.get("proof_id")}, {"_id": 0, "title": 1}) if token else None
+        token = await tokens_col.find_one({"token_id": s["token_id"]}, {"_id": 0})
+        proof = await proofs_col.find_one({"proof_id": token.get("proof_id")}, {"_id": 0, "title": 1}) if token else None
         s["token_title"] = proof["title"] if proof else "Carbon Credit"
         # Calculate current rewards for active stakes
         if s["status"] == "active":
@@ -1641,16 +1697,16 @@ def get_my_stakes(user=Depends(get_current_user)):
 # ============ RETIREMENT CERTIFICATES ============
 
 @app.get("/api/certificates/me")
-def get_my_certificates(user=Depends(get_current_user)):
-    certs = list(certificates_col.find({"user_id": user["user_id"]}, {"_id": 0}).sort("created_at", -1))
+async def get_my_certificates(user=Depends(get_current_user)):
+    certs = await certificates_col.find({"user_id": user["user_id"]}, {"_id": 0}).sort("created_at", -1).to_list(length=None)
     return {"certificates": certs}
 
 @app.get("/api/certificates/{cert_id}")
-def get_certificate(cert_id: str):
-    cert = certificates_col.find_one({"cert_id": cert_id}, {"_id": 0})
+async def get_certificate(cert_id: str):
+    cert = await certificates_col.find_one({"cert_id": cert_id}, {"_id": 0})
     if not cert:
         raise HTTPException(status_code=404, detail="Certificate not found")
-    owner = users_col.find_one({"user_id": cert["user_id"]}, {"_id": 0, "name": 1, "wallet_address": 1})
+    owner = await users_col.find_one({"user_id": cert["user_id"]}, {"_id": 0, "name": 1, "wallet_address": 1})
     cert["owner_name"] = owner["name"] if owner else "Unknown"
     cert["owner_wallet"] = owner.get("wallet_address", "") if owner else ""
     return cert
@@ -1658,18 +1714,19 @@ def get_certificate(cert_id: str):
 # ============ IMPACT DASHBOARD (Platform-wide) ============
 
 @app.get("/api/impact")
-def get_platform_impact():
+async def get_platform_impact():
     pipeline_retired = [{"$group": {"_id": None, "total": {"$sum": "$retired_quantity"}}}]
-    retired_result = list(tokens_col.aggregate(pipeline_retired))
+    retired_result = await tokens_col.aggregate(pipeline_retired).to_list(length=None)
     total_retired = retired_result[0]["total"] if retired_result else 0
 
     pipeline_minted = [{"$group": {"_id": None, "total": {"$sum": "$quantity"}}}]
-    minted_result = list(tokens_col.aggregate(pipeline_minted))
+    minted_result = await tokens_col.aggregate(pipeline_minted).to_list(length=None)
     total_minted = minted_result[0]["total"] if minted_result else 0
 
-    total_users = users_col.count_documents({"role": "user"})
-    total_proofs = proofs_col.count_documents({"status": "approved"})
-    total_staked = sum(s.get("quantity", 0) for s in stakes_col.find({"status": "active"}, {"_id": 0}))
+    total_users = await users_col.count_documents({"role": "user"})
+    total_proofs = await proofs_col.count_documents({"status": "approved"})
+    stakes_list = await stakes_col.find({"status": "active"}, {"_id": 0}).to_list(length=None)
+    total_staked = sum(s.get("quantity", 0) for s in stakes_list)
 
     impact = get_impact_equivalents(total_retired)
 
@@ -1680,5 +1737,5 @@ def get_platform_impact():
         "total_proofs": total_proofs,
         "total_staked": round(total_staked, 4),
         "impact": impact,
-        "market_price": get_market_price(),
+        "market_price": await get_market_price(),
     }

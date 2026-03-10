@@ -1,10 +1,10 @@
 /**
  * frontend/src/utils/blockchain.js
  *
- * ethers.js v5 helper utilities for MetaMask / EIP-1193 wallet interaction.
+ * ethers.js v6 helper utilities for MetaMask / EIP-1193 wallet interaction.
  * Provides:
  *   - connectWallet()       – request MetaMask account access
- *   - getProvider()         – returns an ethers.providers.Web3Provider
+ *   - getProvider()         – returns an ethers.BrowserProvider
  *   - getSigner()           – returns the connected wallet signer
  *   - getChainId()          – returns the current chain ID
  *   - switchToNetwork()     – switch MetaMask to a target chain
@@ -29,10 +29,10 @@ export const SUPPORTED_NETWORKS = {
     blockExplorer: "https://sepolia.etherscan.io",
     nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
   },
-  80001: {
-    name: "Polygon Mumbai",
-    rpcUrl: "https://polygon-mumbai.infura.io/v3/",
-    blockExplorer: "https://mumbai.polygonscan.com",
+  80002: {
+    name: "Polygon Amoy",
+    rpcUrl: "https://polygon-amoy.infura.io/v3/",
+    blockExplorer: "https://amoy.polygonscan.com",
     nativeCurrency: { name: "MATIC", symbol: "MATIC", decimals: 18 },
   },
 };
@@ -45,18 +45,18 @@ export const SUPPORTED_NETWORKS = {
 export function getReadOnlyProvider(chainId = 31337) {
   const network = SUPPORTED_NETWORKS[chainId];
   if (!network) throw new Error(`Unsupported chain ID: ${chainId}`);
-  return new ethers.providers.JsonRpcProvider(network.rpcUrl);
+  return new ethers.JsonRpcProvider(network.rpcUrl);
 }
 
 /**
- * Returns a Web3Provider backed by the injected wallet (MetaMask).
+ * Returns a BrowserProvider backed by the injected wallet (MetaMask).
  * Throws if no injected provider is available.
  */
 export function getProvider() {
   if (!window.ethereum) {
     throw new Error("No Ethereum wallet found. Please install MetaMask.");
   }
-  return new ethers.providers.Web3Provider(window.ethereum, "any");
+  return new ethers.BrowserProvider(window.ethereum, "any");
 }
 
 /**
@@ -65,7 +65,7 @@ export function getProvider() {
 export async function getSigner() {
   const provider = getProvider();
   await provider.send("eth_requestAccounts", []);
-  return provider.getSigner();
+  return await provider.getSigner();
 }
 
 // ─── Wallet connection ─────────────────────────────────────────────────────────
@@ -81,13 +81,13 @@ export async function connectWallet() {
     );
   }
 
-  const provider = new ethers.providers.Web3Provider(window.ethereum, "any");
+  const provider = new ethers.BrowserProvider(window.ethereum, "any");
   await provider.send("eth_requestAccounts", []);
-  const signer = provider.getSigner();
+  const signer = await provider.getSigner();
   const address = await signer.getAddress();
   const network = await provider.getNetwork();
 
-  return { address, chainId: network.chainId, provider, signer };
+  return { address, chainId: Number(network.chainId), provider, signer };
 }
 
 /**
@@ -109,9 +109,9 @@ export async function getConnectedAddress() {
 export async function getChainId() {
   if (!window.ethereum) return null;
   try {
-    const provider = new ethers.providers.Web3Provider(window.ethereum, "any");
+    const provider = new ethers.BrowserProvider(window.ethereum, "any");
     const network = await provider.getNetwork();
-    return network.chainId;
+    return Number(network.chainId);
   } catch {
     return null;
   }
@@ -195,7 +195,7 @@ export function formatAddress(address, chars = 4) {
  * Format wei to ETH string with given decimal places.
  */
 export function formatEth(weiAmount, decimals = 4) {
-  return parseFloat(ethers.utils.formatEther(weiAmount)).toFixed(decimals);
+  return parseFloat(ethers.formatEther(weiAmount)).toFixed(decimals);
 }
 
 // ─── Wallet event listeners ───────────────────────────────────────────────────
@@ -222,3 +222,4 @@ export function subscribeToWalletEvents({ onAccountChange, onChainChange }) {
     window.ethereum.removeListener("chainChanged", handleChain);
   };
 }
+
